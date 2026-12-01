@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PageAudit 0.2.2 - local, privacy-first, passive site audit. Stdlib only. MIT.
+"""PageAudit 0.2.3 - local, privacy-first, passive site audit. Stdlib only. MIT.
 
 Audits a static folder or a URL against published standards (WCAG 2.2, Lighthouse SEO
 audits, OWASP Secure Headers, CWE, GDPR/ePrivacy signals). Passive and read-only:
@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -33,10 +33,12 @@ RULES = {
  "zoom-blocked": ("WCAG 2.2 AA", "1.4.4 Resize Text", WCAG + "#resize-text"),
  "form-label": ("WCAG 2.2 A", "3.3.2 Labels or Instructions / 4.1.2", WCAG + "#labels-or-instructions"),
  "link-text": ("WCAG 2.2 A", "2.4.4 Link Purpose", WCAG + "#link-purpose-in-context"),
- "h1": ("WCAG 2.2 A", "1.3.1 Info and Relationships", WCAG + "#info-and-relationships"),
- "title-length": ("Lighthouse SEO", "document-title", LH + "title-element/"),
+ # heuristics: this tool's own rules of thumb, NOT standards failures. A missing/duplicated H1 is not
+ # a WCAG 1.3.1 violation, and no standard fixes title/description lengths; keep them out of the WCAG/Lighthouse claims.
+ "h1": ("PageAudit heuristic", "one main heading per page", ""),
+ "title-length": ("PageAudit heuristic", "title length 10-70 characters", ""),
+ "meta-description-length": ("PageAudit heuristic", "meta description length 50-160 characters", ""),
  "meta-description": ("Lighthouse SEO", "meta-description", LH + "meta-description/"),
- "meta-description-length": ("Lighthouse SEO", "meta-description", LH + "meta-description/"),
  "canonical": ("Lighthouse SEO", "canonical", LH + "canonical/"),
  "viewport": ("Lighthouse", "viewport", "https://developer.chrome.com/docs/lighthouse/pwa/viewport/"),
  "noindex": ("Lighthouse SEO", "is-crawlable", LH + "is-crawlable/"),
@@ -179,11 +181,19 @@ class Source:
             u = up.urlsplit(target); self.origin = (u.scheme, u.netloc)
             self.start = up.urlunsplit((u.scheme, u.netloc, u.path or "/", u.query, ""))
             self.ip = self.resolve_once(u.hostname, u.port or (443 if u.scheme == "https" else 80))
-            self.robots = rp.RobotFileParser()
+            self.robots = rp.RobotFileParser(); self.robots_status = None
+            # RFC 9309: 2xx = parse the rules; 4xx = no restrictions; 5xx = full disallow.
+            # A network error (status 0) is not a 5xx answer: crawl without restrictions and say so,
+            # so a dead host still reports "start page not reachable" instead of a robots blame.
             try:
                 st, body, _ = self._get(up.urlunsplit((u.scheme, u.netloc, "/robots.txt", "", "")))
-                self.robots.parse(body.decode("utf-8", "replace").splitlines() if st == 200 else [])
-            except Exception: self.robots.parse([])
+                self.robots_status = st
+                if st == 200: self.robots.parse(body.decode("utf-8", "replace").splitlines())
+                elif 500 <= st < 600: self.robots.parse(["User-agent: *", "Disallow: /"])
+                else: self.robots.parse([])
+            except Exception:
+                self.robots_status = 0
+                self.robots.parse([])
         else:
             self.kind = "dir"; self.root = os.path.realpath(target)
             if not os.path.isdir(self.root): raise SystemExit("not a folder or URL: " + target)
@@ -257,10 +267,26 @@ def norm(u):
     p = up.urlsplit(u); return up.urlunsplit((p.scheme, p.netloc, p.path or "/", "", ""))
 
 
+def public_target(t):
+    """The target as reports may show it: userinfo (http://user:pass@host/) is never echoed anywhere."""
+    if t.startswith(("http://", "https://")):
+        u = up.urlsplit(t)
+        if "@" in u.netloc:
+            host = u.hostname or ""
+            try:
+                if u.port: host += ":%d" % u.port
+            except ValueError: pass
+            return up.urlunsplit((u.scheme, host, u.path, u.query, ""))
+    return t
+
+
 def F(sev, code, msg, page=None, fix=""):
     std, rid, src = RULES.get(code, ("", "", ""))
     return {"severity": sev, "code": code, "message": msg, "page": page, "fix": fix,
-            "standard": std, "rule": rid, "source": src}
+            "standard": std, "rule": rid, "source": src, "kind": "heuristic" if std == "PageAudit heuristic" else "standards"}
+
+
+SCORE_NOTE = "The score is PageAudit's own weighted signal over the checks it ran, not a standards-conformance score."
 
 
 def ver(s): return tuple(int(x) for x in (s.split(".") + ["0", "0"])[:3])
@@ -288,8 +314,9 @@ def check_headers(h, https, lab, out):
 
 # standard family -> (per-page check codes, site-wide check codes). "Checks run" = pages x per-page codes + site-wide codes.
 FAMILIES = {
- "WCAG 2.2 (partial)": (["img-alt", "html-lang", "title-missing", "zoom-blocked", "form-label", "link-text", "h1"], []),
- "Lighthouse/Search SEO": (["title-length", "meta-description", "meta-description-length", "canonical", "viewport", "noindex", "broken-link", "title-duplicate"], ["robots", "sitemap"]),
+ "WCAG 2.2 (partial)": (["img-alt", "html-lang", "title-missing", "zoom-blocked", "form-label", "link-text"], []),
+ "Lighthouse/Search SEO": (["meta-description", "canonical", "viewport", "noindex", "broken-link", "title-duplicate"], ["robots", "sitemap"]),
+ "PageAudit heuristics (not standards)": (["h1", "title-length", "meta-description-length"], []),
  "OWASP secure headers": ([], ["hdr-hsts", "hdr-csp", "hdr-nosniff", "hdr-frame", "hdr-referrer", "hdr-permissions", "hdr-server", "cors-wildcard", "cookie-flags"]),
  "GDPR/ePrivacy signals": (["trackers", "third-party"], ["cookie-first-load", "privacy-link"]),
  "CWE passive surface": (["mixed-content", "sri-missing", "open-redirect", "old-library"], ["exposed-file"]),
@@ -310,6 +337,16 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     src = Source(target, delay, allow_private, deadline=deadline)
     W = STRICT if strict else NORMAL
     findings, pages = [], {}
+    if src.kind == "url" and not src.robots.can_fetch(UA, src.start):
+        why = "robots.txt was unavailable (status %s), which RFC 9309 reads as a full disallow" % src.robots_status if src.robots_status not in (200, None) else "robots.txt disallows this agent"
+        findings.append(F("high", "robots", "Nothing crawled: " + why, "/", "Fix /robots.txt or allow the audit agent"))
+        findings.sort(key=lambda f: f["severity"])
+        return {"tool": "PageAudit " + __version__, "target": public_target(target), "mode": "strict" if strict else "normal",
+                "pass_threshold": PASS_STRICT if strict else PASS_NORMAL, "passed": False, "pages": 0, "score": 0, "findings": findings,
+                "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
+                "compliance": compliance(findings, 0, True),
+                "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
+                "score_note": SCORE_NOTE}
     queue, seen = [src.start], {norm(src.start)}
     t_end = time.monotonic() + total_deadline; checked = 0
     while queue and len(pages) < max_pages and time.monotonic() < t_end:
@@ -428,7 +465,9 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     else:
         s = src.fetch("/sitemap.xml")[0]; r = src.fetch("/robots.txt")[0]
     if s != 200: findings.append(F("medium", "sitemap", "No sitemap.xml", None, "Publish /sitemap.xml"))
-    if r != 200: findings.append(F("low", "robots", "No robots.txt", None, "Publish /robots.txt"))
+    if r == 404: findings.append(F("low", "robots", "No robots.txt (404): the site places no crawl restrictions", None, "Publish /robots.txt"))
+    elif 500 <= r < 600: findings.append(F("medium", "robots", "robots.txt unavailable (status %s): treated as disallow-all for this crawl (RFC 9309)" % r, None, "Check the server error on /robots.txt"))
+    elif r != 200: findings.append(F("low", "robots", "robots.txt could not be fetched (status %s): crawled without restrictions" % r, None, "Check /robots.txt answers with 200 or 404"))
     per, penalty = {}, 0                      # each check counts at most 3 times
     for f in findings:
         n = per.get(f["code"], 0)
@@ -438,11 +477,12 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     if not pages: score = 0                    # nothing was audited: never a good score
     findings.sort(key=lambda f: ({"high": 0, "medium": 1, "low": 2}[f["severity"]], f["code"], f["page"] or ""))
     need = PASS_STRICT if strict else PASS_NORMAL
-    return {"tool": "PageAudit " + __version__, "target": target, "mode": "strict" if strict else "normal",
+    return {"tool": "PageAudit " + __version__, "target": public_target(target), "mode": "strict" if strict else "normal",
             "pass_threshold": need, "passed": score >= need and len(pages) > 0, "pages": len(pages), "score": score, "findings": findings,
             "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
             "compliance": compliance(findings, len(pages), src.kind == "url"),
-            "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification."}
+            "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
+            "score_note": SCORE_NOTE}
 
 
 def to_html(r):
@@ -459,14 +499,14 @@ h1{font-size:24px}.top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}.
 td,th{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:13px}.pg{color:#555;word-break:break-word}
 .sv{font-size:12px;padding:1px 8px;border-radius:99px;color:#fff}.high{background:#c62828}.medium{background:#b26a00}.low{background:#607d8b}
 .mut{color:#666;font-size:13px}</style></head><body><main><h1>PageAudit report</h1><div class="mut">%s &middot; %d page(s) &middot; %s mode &middot; %s</div>
-<div class="top"><div class="score">%d</div><div class="k"><b>%s</b> (pass at %d)</div><div class="k"><b>%d</b> high</div><div class="k"><b>%d</b> medium</div><div class="k"><b>%d</b> low</div></div>
+<div class="top"><div class="score" title="PageAudit's own weighted signal, not a standards-conformance score">%d</div><div class="k"><b>%s</b> (pass at %d)</div><div class="k"><b>%d</b> high</div><div class="k"><b>%d</b> medium</div><div class="k"><b>%d</b> low</div></div>
 <table><tr><th>Severity</th><th>Finding</th><th>Page</th><th>Standard / rule</th><th>Fix</th></tr>%s</table>
-<p class="mut">Passive checks only: simple rules mapped to public standards, read them as prompts, not as a certification. Core Web Vitals (LCP, INP, CLS) cannot be measured offline; only their known causes are checked. Everything ran on this machine.</p></main></body></html>""" % (
+<p class="mut">Passive checks only: simple rules mapped to public standards, read them as prompts, not as a certification. The score is PageAudit's own weighted signal, not a standards-conformance score. Findings labeled \"PageAudit heuristic\" are this tool's own rules of thumb, not failures of any published standard. Core Web Vitals (LCP, INP, CLS) cannot be measured offline; only their known causes are checked. Everything ran on this machine.</p></main></body></html>""" % (
         col, e(r["target"]), r["pages"], r["mode"], e(r["tool"]), r["score"], "PASS" if r["passed"] else "FAIL", r["pass_threshold"], c["high"], c["medium"], c["low"], rows)
 
 
 def safe(v):
-    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r", "\n", " ") else v   # spreadsheet formula/whitespace prefixes: force text
 
 
 def main(argv=None):
