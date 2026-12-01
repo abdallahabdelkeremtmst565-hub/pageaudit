@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""PageAudit 0.2.2 - local, privacy-first, passive site audit. Stdlib only. MIT.
+
+Audits a static folder or a URL against published standards (WCAG 2.2, Lighthouse SEO
+audits, OWASP Secure Headers, CWE, GDPR/ePrivacy signals). Passive and read-only:
+same-origin GET requests only, robots.txt obeyed, no payloads. Nothing leaves your machine
+except those requests to the site you point it at.
+"""
+import argparse, csv, html, http.client, ipaddress, json, os, re, socket, ssl, sys, time
+import urllib.parse as up, urllib.request as ur, urllib.error as ue
+import urllib.robotparser as rp
+from html.parser import HTMLParser
+
+__version__ = "0.2.2"
+UA = "PageAudit/%s (+passive site audit; polite)" % __version__
+MAX_BYTES = 5_000_000
+FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
+CACHE_BUDGET = 40_000_000      # bytes of fetched bodies kept in memory
+NORMAL = {"high": 8, "medium": 3, "low": 1}; STRICT = {"high": 10, "medium": 4, "low": 2}
+PASS_NORMAL, PASS_STRICT = 80, 90
+TRACKERS = ("google-analytics.com", "googletagmanager.com", "doubleclick.net", "facebook.net",
+            "connect.facebook.com", "hotjar.com", "clarity.ms", "mixpanel.com", "segment.com",
+            "fullstory.com", "googlesyndication.com", "ads-twitter.com", "snap.licdn.com")
+WCAG = "https://www.w3.org/TR/WCAG22/"
+LH = "https://developer.chrome.com/docs/lighthouse/seo/"
+OWASP = "https://owasp.org/www-project-secure-headers/"
+CWE = "https://cwe.mitre.org/data/definitions/%s.html"
+# code -> (standard, rule id, source URL)
+RULES = {
+ "img-alt": ("WCAG 2.2 A", "1.1.1 Non-text Content", WCAG + "#non-text-content"),
+ "html-lang": ("WCAG 2.2 A", "3.1.1 Language of Page", WCAG + "#language-of-page"),
+ "title-missing": ("WCAG 2.2 A", "2.4.2 Page Titled", WCAG + "#page-titled"),
+ "zoom-blocked": ("WCAG 2.2 AA", "1.4.4 Resize Text", WCAG + "#resize-text"),
+ "form-label": ("WCAG 2.2 A", "3.3.2 Labels or Instructions / 4.1.2", WCAG + "#labels-or-instructions"),
+ "link-text": ("WCAG 2.2 A", "2.4.4 Link Purpose", WCAG + "#link-purpose-in-context"),
+ "h1": ("WCAG 2.2 A", "1.3.1 Info and Relationships", WCAG + "#info-and-relationships"),
+ "title-length": ("Lighthouse SEO", "document-title", LH + "title-element/"),
+ "meta-description": ("Lighthouse SEO", "meta-description", LH + "meta-description/"),
+ "meta-description-length": ("Lighthouse SEO", "meta-description", LH + "meta-description/"),
+ "canonical": ("Lighthouse SEO", "canonical", LH + "canonical/"),
+ "viewport": ("Lighthouse", "viewport", "https://developer.chrome.com/docs/lighthouse/pwa/viewport/"),
+ "noindex": ("Lighthouse SEO", "is-crawlable", LH + "is-crawlable/"),
+ "broken-link": ("Lighthouse SEO", "http-status-code / crawlable links", LH + "http-status-code/"),
+ "broken-image": ("Lighthouse", "image 404", "https://developer.chrome.com/docs/lighthouse/"),
+ "robots": ("Google Search Essentials", "robots.txt", "https://developers.google.com/search/docs/essentials"),
+ "sitemap": ("Google Search Essentials", "sitemap", "https://developers.google.com/search/docs/essentials"),
+ "title-duplicate": ("Google Search Essentials", "unique, descriptive titles", "https://developers.google.com/search/docs/essentials"),
+ "open-graph": ("Open Graph protocol", "og:title, og:image", "https://ogp.me/"),
+ "img-size": ("Core Web Vitals", "CLS <= 0.1 (reserve image space)", "https://web.dev/articles/cls"),
+ "render-blocking": ("Core Web Vitals", "LCP <= 2.5 s (render-blocking script)", "https://web.dev/articles/lcp"),
+ "page-weight": ("Core Web Vitals", "LCP <= 2.5 s (page size)", "https://web.dev/articles/lcp"),
+ "image-weight": ("Core Web Vitals", "LCP <= 2.5 s (image size)", "https://web.dev/articles/lcp"),
+ "hdr-hsts": ("OWASP Secure Headers", "Strict-Transport-Security", OWASP + "#strict-transport-security"),
+ "hdr-csp": ("OWASP Secure Headers", "Content-Security-Policy (XSS, CWE-693)", OWASP + "#content-security-policy"),
+ "hdr-nosniff": ("OWASP Secure Headers", "X-Content-Type-Options (MIME sniffing)", OWASP + "#x-content-type-options"),
+ "hdr-frame": ("OWASP Secure Headers", "X-Frame-Options / frame-ancestors (clickjacking, CWE-1021)", OWASP + "#x-frame-options"),
+ "hdr-referrer": ("OWASP Secure Headers", "Referrer-Policy", OWASP + "#referrer-policy"),
+ "hdr-permissions": ("OWASP Secure Headers", "Permissions-Policy", OWASP + "#permissions-policy"),
+ "hdr-server": ("OWASP / CWE-200", "server version disclosure", CWE % 200),
+ "cors-wildcard": ("OWASP A05 / CWE-942", "permissive CORS with credentials", CWE % 942),
+ "cookie-flags": ("OWASP / CWE-614, CWE-1004, CWE-1275", "cookie Secure, HttpOnly, SameSite", CWE % 614),
+ "mixed-content": ("OWASP A02 / CWE-319", "cleartext resource on https page", CWE % 319),
+ "sri-missing": ("OWASP A08 / CWE-353", "Subresource Integrity", CWE % 353),
+ "exposed-file": ("OWASP A05 / CWE-538", "sensitive file exposed", CWE % 538),
+ "open-redirect": ("OWASP / CWE-601", "open redirect pattern in link", CWE % 601),
+ "old-library": ("OWASP A06 / CWE-1104", "known vulnerable JS library version", CWE % 1104),
+ "trackers": ("GDPR / ePrivacy Art. 5(3)", "tracker loaded before consent signal", "https://eur-lex.europa.eu/eli/dir/2002/58/oj"),
+ "cookie-first-load": ("GDPR / ePrivacy Art. 5(3)", "cookie set on first load", "https://eur-lex.europa.eu/eli/dir/2002/58/oj"),
+ "privacy-link": ("GDPR Art. 13", "privacy notice link", "https://eur-lex.europa.eu/eli/reg/2016/679/oj"),
+ "third-party": ("GDPR Art. 5 / 44", "data sent to other hosts", "https://eur-lex.europa.eu/eli/reg/2016/679/oj"),
+}
+NO_SRI_HOSTS = ("umami.is", "plausible.io", "goatcounter.com", "cloudflareinsights.com", "simpleanalyticscdn.com", "usefathom.com", "pirsch.io")  # vendor-updated scripts cannot carry SRI
+OLD_LIBS = [  # (regex on script url, name, first safe version, advisory)
+ (re.compile(r"jquery[-.@/](\d+\.\d+(?:\.\d+)?)", re.I), "jQuery", (3, 5, 0), "CVE-2020-11022"),
+ (re.compile(r"bootstrap[-.@/](\d+\.\d+(?:\.\d+)?)", re.I), "Bootstrap", (4, 3, 1), "CVE-2019-8331"),
+ (re.compile(r"lodash[-.@/](\d+\.\d+(?:\.\d+)?)", re.I), "lodash", (4, 17, 21), "CVE-2021-23337"),
+ (re.compile(r"moment[-.@/](\d+\.\d+(?:\.\d+)?)", re.I), "Moment.js", (2, 29, 4), "CVE-2022-31129"),
+ (re.compile(r"angular(?:js)?[-.@/](1\.\d+(?:\.\d+)?)", re.I), "AngularJS", (99, 0, 0), "end of life"),
+]
+EXPOSED = [("/.git/HEAD", re.compile(rb"^ref: refs/")), ("/.env", re.compile(rb"^[A-Z0-9_]+=", re.M)),
+           ("/.git/config", re.compile(rb"\[core\]")), ("/.DS_Store", re.compile(rb"^\x00\x00\x00\x01Bud1"))]
+REDIR_PARAMS = re.compile(r"[?&](?:redirect|redirect_uri|redirect_url|return|returnurl|return_to|next|url|goto|dest|continue)=(?:https?(?::|%3a)|//|%2f%2f)", re.I)
+
+
+V6_REFUSE = [ipaddress.ip_network(n) for n in ("64:ff9b:1::/48", "fec0::/10", "2001::/32", "100::/64", "fc00::/7", "ff00::/8")]
+
+def ip_ok(ip, allow_private):
+    """Public unicast addresses only. NAT64, 6to4 and v4-mapped forms are unwrapped and re-checked."""
+    a = ipaddress.ip_address(ip)
+    if allow_private: return True
+    if a.version == 6:
+        if getattr(a, "ipv4_mapped", None): return ip_ok(str(a.ipv4_mapped), False)
+        if a in ipaddress.ip_network("64:ff9b::/96"): return ip_ok(str(ipaddress.ip_address(a.packed[-4:])), False)
+        if a in ipaddress.ip_network("2002::/16"): return ip_ok(str(ipaddress.ip_address(a.packed[2:6])), False)
+        if any(a in n for n in V6_REFUSE) or a.is_multicast: return False
+    return a.is_global and not a.is_multicast
+
+
+class Page(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title = None; self._t = False; self.meta = {}; self.canonical = None; self.lang = None
+        self.h1 = 0; self.imgs = []; self.links = []; self.res = []; self.noindex = False
+        self.scripts = []; self.styles = []; self.inputs = []; self.labels_for = set(); self._lab = 0
+        self.anchors = []; self._a = None; self.in_head = False; self.labelled_by_wrap = 0
+    def handle_starttag(self, tag, attrs):
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "html": self.lang = a.get("lang")
+        elif tag == "head": self.in_head = True
+        elif tag == "body": self.in_head = False
+        elif tag == "title": self._t = True; self.title = ""
+        elif tag == "meta":
+            k = (a.get("name") or a.get("property") or "").lower()
+            if k: self.meta[k] = a.get("content", "")
+            if k == "robots" and "noindex" in a.get("content", "").lower(): self.noindex = True
+        elif tag == "link":
+            rel = a.get("rel", "").lower().split()
+            if "canonical" in rel: self.canonical = a.get("href", "")
+            if "stylesheet" in rel and a.get("href"): self.res.append(a["href"]); self.styles.append(a)
+        elif tag == "h1": self.h1 += 1
+        elif tag == "img":
+            self.imgs.append(a)
+            if a.get("src"): self.res.append(a["src"])
+        elif tag == "a" and a.get("href"):
+            self.links.append(a["href"]); self._a = [a, ""]
+        elif tag == "script":
+            a["_head"] = self.in_head; self.scripts.append(a)
+            if a.get("src"): self.res.append(a["src"])
+        elif tag in ("iframe", "source", "video", "audio") and a.get("src"): self.res.append(a["src"])
+        elif tag == "label":
+            self._lab += 1
+            if a.get("for"): self.labels_for.add(a["for"])
+        elif tag in ("input", "select", "textarea"):
+            if a.get("type", "text").lower() not in ("hidden", "submit", "button", "image", "reset"):
+                a["_wrapped"] = self._lab > 0; self.inputs.append(a)
+    def handle_endtag(self, tag):
+        if tag == "title": self._t = False
+        elif tag == "label" and self._lab: self._lab -= 1
+        elif tag == "a" and self._a: self.anchors.append(self._a); self._a = None
+    def handle_data(self, d):
+        if self._t and self.title is not None: self.title += d
+        if self._a is not None: self._a[1] += d
+
+
+def parse(text):
+    p = Page()
+    try: p.feed(text); p.close()
+    except Exception: pass
+    return p
+
+
+def _connect(ips, port, timeout):
+    """Try each validated address in order (an unreachable IPv6 must not block an IPv4 host)."""
+    err = None
+    for ip in ips:
+        try: return socket.create_connection((ip, port), timeout)
+        except OSError as e: err = e
+    raise err or OSError("no address")
+
+
+class PinHTTP(http.client.HTTPConnection):
+    """Connects to a pre-validated IP; the Host header still carries the hostname."""
+    def __init__(self, *a, ip=None, **k): super().__init__(*a, **k); self._ip = ip
+    def connect(self): self.sock = _connect(self._ip, self.port, self.timeout)
+
+class PinHTTPS(http.client.HTTPSConnection):
+    def __init__(self, *a, ip=None, **k): super().__init__(*a, **k); self._ip = ip
+    def connect(self):
+        s = _connect(self._ip, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(s, server_hostname=self.host)
+
+
+class Source:
+    def __init__(self, target, delay=0.5, allow_private=False, timeout=5, deadline=FETCH_DEADLINE):
+        self.delay = delay; self.timeout = timeout; self.deadline = deadline; self.last = 0
+        self.allow_private = allow_private; self.cache = {}; self.cached = 0; self.hdr = {}
+        if target.startswith(("http://", "https://")):
+            self.kind = "url"; self.root = target
+            u = up.urlsplit(target); self.origin = (u.scheme, u.netloc)
+            self.start = up.urlunsplit((u.scheme, u.netloc, u.path or "/", u.query, ""))
+            self.ip = self.resolve_once(u.hostname, u.port or (443 if u.scheme == "https" else 80))
+            self.robots = rp.RobotFileParser()
+            try:
+                st, body, _ = self._get(up.urlunsplit((u.scheme, u.netloc, "/robots.txt", "", "")))
+                self.robots.parse(body.decode("utf-8", "replace").splitlines() if st == 200 else [])
+            except Exception: self.robots.parse([])
+        else:
+            self.kind = "dir"; self.root = os.path.realpath(target)
+            if not os.path.isdir(self.root): raise SystemExit("not a folder or URL: " + target)
+            self.start = "/index.html"
+    def resolve_once(self, host, port):
+        """Resolve one time, validate every answer, then connect only to that IP (no DNS re-lookup)."""
+        try: infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror: raise SystemExit("cannot resolve " + str(host))
+        for i in infos:
+            if not ip_ok(i[4][0], self.allow_private):
+                raise SystemExit("refusing non-public address %s (use --allow-private for your own local preview)" % i[4][0])
+        return list(dict.fromkeys(i[4][0] for i in infos))
+    def opener(self):
+        src = self
+        class H(ur.HTTPHandler):
+            def http_open(h, req): return h.do_open(PinHTTP, req, ip=src.ip)
+        class S(ur.HTTPSHandler):
+            def https_open(h, req): return h.do_open(PinHTTPS, req, ip=src.ip, context=ssl.create_default_context())
+        class R(ur.HTTPRedirectHandler):
+            def redirect_request(h, req, fp, code, msg, headers, newurl):
+                return super().redirect_request(req, fp, code, msg, headers, newurl) if src.same_origin(newurl) else None
+        return ur.build_opener(H, S, R, ur.HTTPErrorProcessor)
+    def _get(self, url):
+        wait = self.delay - (time.time() - self.last)
+        if wait > 0: time.sleep(wait)
+        self.last = time.time(); end = time.monotonic() + self.deadline
+        try:
+            with self.opener().open(ur.Request(url, headers={"User-Agent": UA}), timeout=self.timeout) as r:
+                buf = bytearray()
+                while len(buf) <= MAX_BYTES:
+                    if time.monotonic() > end: return 0, b"", ""        # total deadline hit
+                    c = r.read1(8192)
+                    if not c: break
+                    buf += c
+                self.hdr[url] = r.headers
+                return r.status, bytes(buf[:MAX_BYTES]), r.headers.get("Content-Type", "")
+        except ue.HTTPError as e:
+            self.hdr[url] = e.headers
+            if "infinite loop" in str(getattr(e, "msg", "")) or "redirect" in str(getattr(e, "msg", "")).lower() and e.code in (300, 310): return -4, b"", ""
+            return (-3 if e.code in (301, 302, 303, 307, 308) else e.code), b"", ""
+        except Exception:
+            return 0, b"", ""
+    def same_origin(self, url):
+        u = up.urlsplit(url); return (u.scheme, u.netloc) == self.origin
+    def fetch(self, p):
+        if p in self.cache: return self.cache[p]
+        if self.kind == "url":
+            if not self.same_origin(p): res = (-1, b"", "")
+            elif not self.robots.can_fetch(UA, p): res = (-2, b"", "")
+            else: res = self._get(p)
+        else: res = self._read_local(p)
+        if self.cached + len(res[1]) <= CACHE_BUDGET:
+            self.cache[p] = res; self.cached += len(res[1])
+        return res
+    def _read_local(self, rel):
+        rel = up.unquote(rel.split("#")[0].split("?")[0]).lstrip("/")
+        full = os.path.realpath(os.path.join(self.root, rel))
+        if full != self.root and not full.startswith(self.root + os.sep): return (-1, b"", "")
+        if os.path.isdir(full): full = os.path.join(full, "index.html")
+        if not os.path.isfile(full): return (404, b"", "")
+        with open(full, "rb") as f: data = f.read(MAX_BYTES)
+        return (200, data, "text/html" if full.lower().endswith((".html", ".htm")) else "application/octet-stream")
+    def resolve(self, base, href):
+        href = href.strip()
+        if not href or href.startswith(("mailto:", "tel:", "javascript:", "data:", "#")): return None
+        if self.kind == "dir" and href.startswith(("http://", "https://", "//")): return href
+        return up.urljoin(base, href).split("#")[0]
+
+
+def norm(u):
+    p = up.urlsplit(u); return up.urlunsplit((p.scheme, p.netloc, p.path or "/", "", ""))
+
+
+def F(sev, code, msg, page=None, fix=""):
+    std, rid, src = RULES.get(code, ("", "", ""))
+    return {"severity": sev, "code": code, "message": msg, "page": page, "fix": fix,
+            "standard": std, "rule": rid, "source": src}
+
+
+def ver(s): return tuple(int(x) for x in (s.split(".") + ["0", "0"])[:3])
+
+
+def check_headers(h, https, lab, out):
+    g = lambda k: (h.get(k) or "")
+    if https and not g("Strict-Transport-Security"): out.append(F("high", "hdr-hsts", "No Strict-Transport-Security header", lab, "Send max-age=31536000; includeSubDomains"))
+    if not g("Content-Security-Policy"): out.append(F("medium", "hdr-csp", "No Content-Security-Policy header (XSS defence in depth)", lab, "Add a CSP, start with default-src 'self'"))
+    if g("X-Content-Type-Options").lower() != "nosniff": out.append(F("medium", "hdr-nosniff", "X-Content-Type-Options: nosniff missing", lab, "Send X-Content-Type-Options: nosniff"))
+    if not g("X-Frame-Options") and "frame-ancestors" not in g("Content-Security-Policy").lower(): out.append(F("medium", "hdr-frame", "No clickjacking protection (X-Frame-Options or CSP frame-ancestors)", lab, "Send X-Frame-Options: DENY or frame-ancestors 'self'"))
+    if not g("Referrer-Policy"): out.append(F("low", "hdr-referrer", "No Referrer-Policy header", lab, "Send Referrer-Policy: strict-origin-when-cross-origin"))
+    if not g("Permissions-Policy"): out.append(F("low", "hdr-permissions", "No Permissions-Policy header", lab, "Restrict camera, microphone, geolocation"))
+    for k in ("Server", "X-Powered-By"):
+        if re.search(r"\d+\.\d+", g(k)): out.append(F("low", "hdr-server", "%s header discloses a version: %s" % (k, g(k)[:40]), lab, "Hide version numbers"))
+    if g("Access-Control-Allow-Origin") == "*" and g("Access-Control-Allow-Credentials").lower() == "true":
+        out.append(F("high", "cors-wildcard", "CORS allows any origin with credentials", lab, "Name the allowed origins"))
+    for c in (h.get_all("Set-Cookie") or []):
+        name = c.split("=", 1)[0].strip(); low = c.lower(); miss = []
+        if https and "secure" not in low: miss.append("Secure")
+        if "httponly" not in low: miss.append("HttpOnly")
+        if "samesite" not in low: miss.append("SameSite")
+        if miss: out.append(F("medium", "cookie-flags", "Cookie %s lacks %s" % (name[:30], ", ".join(miss)), lab, "Set the missing flags"))
+
+
+# standard family -> (per-page check codes, site-wide check codes). "Checks run" = pages x per-page codes + site-wide codes.
+FAMILIES = {
+ "WCAG 2.2 (partial)": (["img-alt", "html-lang", "title-missing", "zoom-blocked", "form-label", "link-text", "h1"], []),
+ "Lighthouse/Search SEO": (["title-length", "meta-description", "meta-description-length", "canonical", "viewport", "noindex", "broken-link", "title-duplicate"], ["robots", "sitemap"]),
+ "OWASP secure headers": ([], ["hdr-hsts", "hdr-csp", "hdr-nosniff", "hdr-frame", "hdr-referrer", "hdr-permissions", "hdr-server", "cors-wildcard", "cookie-flags"]),
+ "GDPR/ePrivacy signals": (["trackers", "third-party"], ["cookie-first-load", "privacy-link"]),
+ "CWE passive surface": (["mixed-content", "sri-missing", "open-redirect", "old-library"], ["exposed-file"]),
+ "Core Web Vitals causes": (["img-size", "render-blocking", "page-weight", "image-weight"], []),
+}
+
+def compliance(findings, pages, is_url):
+    out = {}
+    for fam, (pp, site) in FAMILIES.items():
+        if not is_url and fam == "OWASP secure headers": out[fam] = None; continue   # headers need a live server
+        run = pages * len(pp) + len(site)
+        bad = len({(f["code"], f["page"] if f["code"] in pp else None) for f in findings if f["code"] in pp or f["code"] in site})
+        out[fam] = {"run": run, "passed": max(0, run - bad), "pct": round(100 * max(0, run - bad) / run, 1) if run else None}
+    return out
+
+
+def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, deadline=FETCH_DEADLINE, total_deadline=300, max_link_checks=60):
+    src = Source(target, delay, allow_private, deadline=deadline)
+    W = STRICT if strict else NORMAL
+    findings, pages = [], {}
+    queue, seen = [src.start], {norm(src.start)}
+    t_end = time.monotonic() + total_deadline; checked = 0
+    while queue and len(pages) < max_pages and time.monotonic() < t_end:
+        url = queue.pop(0); st, body, ct = src.fetch(url)
+        label = url if src.kind == "dir" else (up.urlsplit(url).path or "/")
+        if st != 200:
+            if url == src.start: findings.append(F("high", "broken-link", "Start page not reachable (status %s)" % st, label, "Check the address or folder has index.html"))
+            continue
+        if src.kind == "url" and "html" not in ct.lower(): continue
+        p = parse(body.decode("utf-8", "replace")); pages[url] = {"label": label, "bytes": len(body), "p": p}
+        for h in p.links:
+            n = src.resolve(url, h)
+            if not n: continue
+            n = norm(n)
+            if n in seen: continue
+            if src.kind == "url" and not src.same_origin(n): continue
+            if src.kind == "dir" and n.startswith(("http://", "https://", "//")): continue
+            last = n.split("?")[0].rsplit("/", 1)[-1]
+            if "." in last and not last.lower().endswith((".html", ".htm")): continue
+            seen.add(n); queue.append(n)
+    titles, broken_seen, https = {}, set(), src.kind == "url" and src.origin[0] == "https"
+    for url, d in pages.items():
+        p, lab = d["p"], d["label"]
+        t = (p.title or "").strip()
+        if not t: findings.append(F("high", "title-missing", "No <title>", lab, "Add a unique title of 10-70 characters"))
+        else:
+            titles.setdefault(t, []).append(lab)
+            if not 10 <= len(t) <= 70: findings.append(F("low", "title-length", "Title is %d characters (aim for 10-70)" % len(t), lab, "Rewrite the title"))
+        md = p.meta.get("description", "").strip()
+        if not md: findings.append(F("medium", "meta-description", "No meta description", lab, "Add a 50-160 character summary"))
+        elif not 50 <= len(md) <= 160: findings.append(F("low", "meta-description-length", "Meta description is %d characters (aim for 50-160)" % len(md), lab, "Adjust the length"))
+        if not p.canonical: findings.append(F("low", "canonical", "No canonical link", lab, 'Add <link rel="canonical">'))
+        vp = p.meta.get("viewport")
+        if vp is None: findings.append(F("high", "viewport", "No viewport meta tag (mobile layout breaks)", lab, 'Add <meta name="viewport" content="width=device-width, initial-scale=1">'))
+        elif re.search(r"user-scalable\s*=\s*(no|0)|maximum-scale\s*=\s*1(\.0)?\b", vp, re.I): findings.append(F("high", "zoom-blocked", "Viewport blocks pinch zoom", lab, "Remove user-scalable=no and maximum-scale=1"))
+        if not p.lang: findings.append(F("medium", "html-lang", "<html> has no lang attribute", lab, 'Add lang="en" (or your language)'))
+        if p.h1 != 1: findings.append(F("medium", "h1", "Page has %d <h1> elements (want exactly 1)" % p.h1, lab, "Use one main heading"))
+        if "og:title" not in p.meta or "og:image" not in p.meta: findings.append(F("low", "open-graph", "Missing og:title or og:image (weak link previews)", lab, "Add Open Graph tags"))
+        if p.noindex: findings.append(F("medium", "noindex", "Page is set to noindex", lab, "Remove if you want it in search"))
+        n_alt = [i for i in p.imgs if "alt" not in i]
+        if n_alt: findings.append(F("medium", "img-alt", "%d image(s) without alt text" % len(n_alt), lab, 'Add alt text (alt="" for decoration)'))
+        n_dim = [i for i in p.imgs if not (i.get("width") and i.get("height"))]
+        if n_dim: findings.append(F("low", "img-size", "%d image(s) without width/height (layout shift)" % len(n_dim), lab, "Set width and height"))
+        unl = [i for i in p.inputs if not (i.get("id") in p.labels_for or i["_wrapped"] or i.get("aria-label") or i.get("aria-labelledby") or i.get("title"))]
+        if unl: findings.append(F("medium", "form-label", "%d form field(s) without a label" % len(unl), lab, "Add <label for> or aria-label"))
+        bad = [a for a, txt in p.anchors if not (txt.strip() or a.get("aria-label")) or txt.strip().lower() in ("click here", "here", "read more", "more")]
+        if bad: findings.append(F("low", "link-text", "%d link(s) with empty or generic text" % len(bad), lab, "Describe where the link goes"))
+        blocking = [s for s in p.scripts if s.get("src") and s["_head"] and "async" not in s and "defer" not in s and s.get("type") != "module"]
+        if blocking: findings.append(F("low", "render-blocking", "%d render-blocking script(s) in <head>" % len(blocking), lab, "Add defer or async"))
+        if d["bytes"] > 500_000: findings.append(F("medium", "page-weight", "HTML is %d KB" % (d["bytes"] // 1024), lab, "Trim inline data"))
+        third = set()
+        for r in p.res:
+            n = src.resolve(url, r)
+            if not n: continue
+            if n.startswith("//"): n = "https:" + n
+            u = up.urlsplit(n)
+            if u.scheme in ("http", "https") and u.netloc:
+                if not (src.kind == "url" and (u.scheme, u.netloc) == src.origin): third.add(u.netloc.lower())
+                if https and u.scheme == "http": findings.append(F("high", "mixed-content", "Insecure http:// resource on an https page: " + n[:80], lab, "Use https"))
+        trk = sorted(h for h in third if any(t in h for t in TRACKERS)); raw = sorted(h for h in third if h not in trk)
+        if trk: findings.append(F("high", "trackers", "Known tracker(s): " + ", ".join(trk), lab, "Remove, or use a cookieless analytics tool"))
+        if raw: findings.append(F("low", "third-party", "Loads from %d other host(s): %s" % (len(raw), ", ".join(raw[:5])), lab, "Self-host or drop what you can"))
+        for s in p.scripts + p.styles:
+            ref = s.get("src") or s.get("href")
+            if not ref: continue
+            n = src.resolve(url, ref)
+            if n and n.startswith("//"): n = "https:" + n
+            host = up.urlsplit(n).netloc.lower() if n else ""
+            if n and n.startswith(("http://", "https://")) and not (src.kind == "url" and src.same_origin(n)) and not s.get("integrity") \
+                    and not any(t in host for t in TRACKERS + NO_SRI_HOSTS):
+                findings.append(F("low", "sri-missing", "Third-party asset without integrity attribute: " + n[:70], lab, "SRI suits version-pinned CDN files only; pin the version and add integrity + crossorigin"))
+            for rx, name, safe, adv in OLD_LIBS:
+                m = rx.search(ref or "")
+                if m and ver(m.group(1)) < safe: findings.append(F("high", "old-library", "%s %s is outdated (%s)" % (name, m.group(1), adv), lab, "Upgrade %s" % name))
+        for h in p.links:
+            if REDIR_PARAMS.search(h): findings.append(F("medium", "open-redirect", "Link carries an external redirect parameter: " + h[:70], lab, "Allow-list redirect targets"))
+        if not any("privacy" in (a.get("href", "") + t).lower() for a, t in p.anchors) and url == src.start:
+            findings.append(F("medium", "privacy-link", "No privacy notice link found on the start page", lab, "Link a privacy policy from every page"))
+        for h in p.links:
+            n = src.resolve(url, h)
+            if not n or n in broken_seen: continue
+            internal = (src.kind == "dir" and not n.startswith(("http://", "https://", "//"))) or (src.kind == "url" and src.same_origin(n))
+            if not internal: continue
+            if n not in src.cache:
+                if checked >= max_link_checks or time.monotonic() > t_end: continue
+                checked += 1
+            s2, _, _ = src.fetch(n)
+            if s2 == -4:
+                broken_seen.add(n); findings.append(F("medium", "broken-link", "Redirect loop or too many redirects: %s" % h[:70], lab, "Fix the redirect"))
+            elif s2 == -3:
+                broken_seen.add(n); findings.append(F("low", "broken-link", "Redirect to another host, not followed: %s" % h[:70], lab, "Check the redirect target"))
+            elif s2 in (404, 0) or s2 >= 400:
+                broken_seen.add(n); findings.append(F("high", "broken-link", "Broken link %s (status %s)" % (h[:80], s2), lab, "Fix or remove the link"))
+        for i in p.imgs:
+            s = i.get("src", ""); n = src.resolve(url, s) if s else None
+            if n and not n.startswith("//") and ((src.kind == "dir" and not n.startswith("http")) or (src.kind == "url" and src.same_origin(n))):
+                s2, b2, _ = src.fetch(n)
+                if s2 in (404, 0) or s2 >= 400: findings.append(F("high", "broken-image", "Image not found: %s" % s[:80], lab, "Fix the path"))
+                elif len(b2) > 300_000: findings.append(F("medium", "image-weight", "Image %s is %d KB" % (s[:60], len(b2) // 1024), lab, "Compress or resize"))
+    for t, labs in titles.items():
+        if len(labs) > 1: findings.append(F("medium", "title-duplicate", "Same title on %d pages: %s" % (len(labs), t[:50]), ", ".join(labs[:3]), "Give each page its own title"))
+    if src.kind == "url":
+        base = up.urlunsplit((src.origin[0], src.origin[1], "", "", ""))
+        s = src.fetch(base + "/sitemap.xml")[0]; r = src.fetch(base + "/robots.txt")[0]
+        h0 = src.hdr.get(src.start)
+        if h0 is not None: check_headers(h0, https, "/", findings)
+        cookies_first = [c.split("=", 1)[0] for c in (h0.get_all("Set-Cookie") or [])] if h0 is not None else []
+        if cookies_first: findings.append(F("medium", "cookie-first-load", "Cookie(s) set on first load, before any consent: " + ", ".join(cookies_first[:4]), "/", "Set only strictly necessary cookies before consent"))
+        for path, rx in EXPOSED:      # one polite GET each, public paths only
+            u = base + path
+            if not src.robots.can_fetch(UA, u): continue
+            st2, b2, ct2 = src._get(u)
+            if st2 == 0: break              # timed out: stop probing
+            if st2 == 200 and "html" not in ct2.lower() and rx.search(b2[:2000]):
+                findings.append(F("high", "exposed-file", "Sensitive file is publicly readable: " + path, path, "Remove it from the web root"))
+    else:
+        s = src.fetch("/sitemap.xml")[0]; r = src.fetch("/robots.txt")[0]
+    if s != 200: findings.append(F("medium", "sitemap", "No sitemap.xml", None, "Publish /sitemap.xml"))
+    if r != 200: findings.append(F("low", "robots", "No robots.txt", None, "Publish /robots.txt"))
+    per, penalty = {}, 0                      # each check counts at most 3 times
+    for f in findings:
+        n = per.get(f["code"], 0)
+        if n < 3: penalty += W[f["severity"]]
+        per[f["code"]] = n + 1
+    score = max(0, 100 - penalty)
+    if not pages: score = 0                    # nothing was audited: never a good score
+    findings.sort(key=lambda f: ({"high": 0, "medium": 1, "low": 2}[f["severity"]], f["code"], f["page"] or ""))
+    need = PASS_STRICT if strict else PASS_NORMAL
+    return {"tool": "PageAudit " + __version__, "target": target, "mode": "strict" if strict else "normal",
+            "pass_threshold": need, "passed": score >= need and len(pages) > 0, "pages": len(pages), "score": score, "findings": findings,
+            "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
+            "compliance": compliance(findings, len(pages), src.kind == "url"),
+            "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification."}
+
+
+def to_html(r):
+    e = html.escape
+    rows = "".join('<tr><td><span class="sv %s">%s</span></td><td>%s</td><td class="pg">%s</td><td class="pg">%s</td><td>%s</td></tr>' % (
+        f["severity"], f["severity"], e(f["message"]), e(f["page"] or "site"),
+        ('<a href="%s" rel="noopener noreferrer">%s</a>' % (e(f["source"], True), e(f["standard"] + ": " + f["rule"])) if f["source"].startswith("https://") else e(f["standard"])),
+        e(f["fix"])) for f in r["findings"])
+    c = r["counts"]; col = "#1a7f37" if r["passed"] else "#c62828"
+    return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PageAudit report</title>
+<style>body{font:15px/1.5 system-ui,sans-serif;margin:0;background:#f7f7f9;color:#1c1c1e}main{max-width:1100px;margin:0 auto;padding:22px 16px}
+h1{font-size:24px}.top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}.score{font-size:56px;font-weight:700;color:%s}
+.k{background:#fff;border:1px solid #e3e3e8;border-radius:10px;padding:10px 16px}table{width:100%%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;margin-top:16px}
+td,th{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:13px}.pg{color:#555;word-break:break-word}
+.sv{font-size:12px;padding:1px 8px;border-radius:99px;color:#fff}.high{background:#c62828}.medium{background:#b26a00}.low{background:#607d8b}
+.mut{color:#666;font-size:13px}</style></head><body><main><h1>PageAudit report</h1><div class="mut">%s &middot; %d page(s) &middot; %s mode &middot; %s</div>
+<div class="top"><div class="score">%d</div><div class="k"><b>%s</b> (pass at %d)</div><div class="k"><b>%d</b> high</div><div class="k"><b>%d</b> medium</div><div class="k"><b>%d</b> low</div></div>
+<table><tr><th>Severity</th><th>Finding</th><th>Page</th><th>Standard / rule</th><th>Fix</th></tr>%s</table>
+<p class="mut">Passive checks only: simple rules mapped to public standards, read them as prompts, not as a certification. Core Web Vitals (LCP, INP, CLS) cannot be measured offline; only their known causes are checked. Everything ran on this machine.</p></main></body></html>""" % (
+        col, e(r["target"]), r["pages"], r["mode"], e(r["tool"]), r["score"], "PASS" if r["passed"] else "FAIL", r["pass_threshold"], c["high"], c["medium"], c["low"], rows)
+
+
+def safe(v):
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Local, passive, privacy-first site audit.")
+    ap.add_argument("target", help="folder of static files, or an http(s) URL")
+    ap.add_argument("--max-pages", type=int, default=50); ap.add_argument("--delay", type=float, default=0.5)
+    ap.add_argument("--html"); ap.add_argument("--json"); ap.add_argument("--csv")
+    ap.add_argument("--deadline", type=int, default=300, help="stop crawling after this many seconds (default 300)")
+    ap.add_argument("--strict", action="store_true", help="heavier weights, pass at 90 instead of 80")
+    ap.add_argument("--fail-under", type=int, help="exit 1 if score is below this (default: the mode's pass mark)")
+    ap.add_argument("--allow-private", action="store_true", help="allow localhost/LAN URLs (your own preview)")
+    ap.add_argument("--version", action="version", version=__version__)
+    a = ap.parse_args(argv)
+    a.max_pages = max(1, min(a.max_pages, 500)); a.delay = max(0.0, a.delay)
+    r = audit(a.target, a.max_pages, a.delay, a.allow_private, a.strict, total_deadline=a.deadline)
+    if a.html:
+        with open(a.html, "w", encoding="utf-8") as f: f.write(to_html(r))
+    if a.json:
+        with open(a.json, "w", encoding="utf-8") as f: json.dump(r, f, indent=1)
+    if a.csv:
+        with open(a.csv, "w", encoding="utf-8", newline="") as f:
+            wr = csv.writer(f); wr.writerow(["severity", "code", "message", "page", "fix", "standard", "rule"])
+            for x in r["findings"]: wr.writerow([safe(x[k] or "") for k in ("severity", "code", "message", "page", "fix", "standard", "rule")])
+    print("%s: score %d/100 (%s, %s mode), %d page(s), %d high / %d medium / %d low" % (r["target"], r["score"], "PASS" if r["passed"] else "FAIL", r["mode"], r["pages"], r["counts"]["high"], r["counts"]["medium"], r["counts"]["low"]))
+    for f in r["findings"][:15]: print(" [%s] %s (%s) [%s]" % (f["severity"], f["message"], f["page"] or "site", f["rule"] or f["code"]))
+    limit = a.fail_under if a.fail_under is not None else r["pass_threshold"]
+    return 1 if r["score"] < limit or r["pages"] == 0 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
