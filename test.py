@@ -1,0 +1,258 @@
+import json, os, tempfile, threading, unittest, http.server, functools
+import pageaudit as pa
+
+GOOD = '''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>%s page title here</title><meta name="description" content="A long enough description of this page so that it sits inside the recommended range of text.">
+<link rel="canonical" href="https://x.test/%s"><meta property="og:title" content="t"><meta property="og:image" content="i.png"></head>
+<body><h1>Hello</h1><a href="privacy.html">Privacy policy</a><img src="i.png" alt="pic" width="10" height="10">%s</body></html>'''
+BAD = '<html><head><script src="https://www.google-analytics.com/a.js"></script></head><body><h1>a</h1><h1>b</h1><img src="gone.png"><a href="missing.html">x</a></body></html>'
+
+def w(root, name, text, mode="w"):
+    p = os.path.join(root, name); os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, mode) as f: f.write(text)
+
+def good_site(root):
+    w(root, "index.html", GOOD % ("Home", "", '<a href="about.html">about</a>'))
+    w(root, "about.html", GOOD % ("About", "about.html", ''))
+    w(root, "i.png", b"\x89PNG" + b"0" * 20, "wb")
+    w(root, "privacy.html", GOOD.replace("<a href=\"privacy.html\">Privacy policy</a>", "") % ("Privacy", "privacy.html", "")); w(root, "sitemap.xml", "<urlset/>"); w(root, "robots.txt", "User-agent: *\n")
+
+def codes(r): return [f["code"] for f in r["findings"]]
+
+class Local(unittest.TestCase):
+    def setUp(self): self.d = tempfile.mkdtemp(); self.old = pa.time.sleep
+    def test_clean_site_scores_100(self):
+        good_site(self.d); r = pa.audit(self.d, delay=0)
+        self.assertEqual(r["findings"], []); self.assertEqual(r["score"], 100); self.assertEqual(r["pages"], 3)
+    def test_planted_defects_found(self):
+        good_site(self.d); w(self.d, "index.html", GOOD % ("Home", "", '<a href="bad.html">b</a>'))
+        w(self.d, "bad.html", BAD)
+        c = codes(pa.audit(self.d, delay=0))
+        for want in ["title-missing", "meta-description", "viewport", "html-lang", "h1", "trackers", "broken-image", "broken-link", "img-alt", "canonical", "open-graph"]:
+            self.assertIn(want, c)
+    def test_missing_sitemap_robots(self):
+        good_site(self.d); os.remove(os.path.join(self.d, "sitemap.xml")); os.remove(os.path.join(self.d, "robots.txt"))
+        c = codes(pa.audit(self.d, delay=0)); self.assertIn("sitemap", c); self.assertIn("robots", c)
+    def test_duplicate_titles(self):
+        good_site(self.d); w(self.d, "about.html", GOOD % ("Home", "about.html", ""))
+        self.assertIn("title-duplicate", codes(pa.audit(self.d, delay=0)))
+    def test_noindex_and_lengths(self):
+        good_site(self.d); w(self.d, "index.html", '<html lang="en"><head><title>Hi</title><meta name="robots" content="noindex"><meta name="viewport" content="x"></head><body><h1>a</h1></body></html>')
+        c = codes(pa.audit(self.d, delay=0)); self.assertIn("noindex", c); self.assertIn("title-length", c)
+    def test_malformed_html_does_not_crash(self):
+        good_site(self.d); w(self.d, "index.html", "<html><head><title>x<meta <<< <a href=")
+        pa.audit(self.d, delay=0)
+    def test_empty_folder(self):
+        r = pa.audit(self.d, delay=0); self.assertIn("broken-link", codes(r))
+    def test_path_traversal_ignored(self):
+        good_site(self.d); w(self.d, "index.html", GOOD % ("Home", "", '<a href="../../../../etc/passwd">x</a><a href="/../../etc/hosts">y</a>'))
+        r = pa.audit(self.d, delay=0)
+        self.assertEqual(r["pages"], 2)
+    def test_page_cap(self):
+        links = "".join('<a href="p%d.html">p</a>' % i for i in range(20))
+        good_site(self.d); w(self.d, "index.html", GOOD % ("Home", "", links))
+        for i in range(20): w(self.d, "p%d.html" % i, GOOD % ("P%d" % i, "", ""))
+        self.assertEqual(pa.audit(self.d, max_pages=5, delay=0)["pages"], 5)
+    def test_score_cap_per_check(self):
+        good_site(self.d); links = "".join('<a href="n%d.html">p</a>' % i for i in range(30))
+        w(self.d, "index.html", GOOD % ("Home", "", links))
+        r = pa.audit(self.d, delay=0)
+        self.assertEqual(r["score"], 100 - 3 * 8)  # 30 broken links count 3 times
+    def test_html_report_escapes(self):
+        good_site(self.d); w(self.d, "index.html", GOOD % ("Home", "", '<a href="&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;.html">x</a>'))
+        r = pa.audit(self.d, delay=0); h = pa.to_html(r)
+        self.assertNotIn("<script>alert", h)
+    def test_cli_outputs_and_fail_under(self):
+        good_site(self.d); w(self.d, "bad.html", BAD); w(self.d, "index.html", GOOD % ("Home", "", '<a href="bad.html">b</a>'))
+        out = os.path.join(self.d, "r.html"); js = os.path.join(self.d, "r.json")
+        self.assertEqual(pa.main([self.d, "--delay", "0", "--html", out, "--json", js, "--fail-under", "99"]), 1)
+        self.assertEqual(pa.main([self.d, "--delay", "0", "--fail-under", "1"]), 0)
+        self.assertTrue(os.path.getsize(out) > 500); self.assertIn("score", json.load(open(js)))
+
+class Quiet(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+class Served(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp(); good_site(cls.d)
+        w(cls.d, "index.html", GOOD % ("Home", "", '<a href="about.html">a</a><a href="nope.html">n</a><a href="https://other.test/x">o</a><a href="private/">p</a>'))
+        w(cls.d, "robots.txt", "User-agent: *\nDisallow: /private/\n"); w(cls.d, "private/index.html", GOOD % ("Secret", "", ""))
+        cls.s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=cls.d))
+        cls.port = cls.s.server_address[1]; threading.Thread(target=cls.s.serve_forever, daemon=True).start()
+    @classmethod
+    def tearDownClass(cls): cls.s.shutdown()
+    def test_private_address_refused_by_default(self):
+        with self.assertRaises(SystemExit): pa.audit("http://127.0.0.1:%d/" % self.port, delay=0)
+    def test_url_audit_finds_broken_and_respects_robots(self):
+        r = pa.audit("http://127.0.0.1:%d/" % self.port, delay=0, allow_private=True)
+        self.assertIn("broken-link", codes(r))
+        self.assertEqual(r["pages"], 3)  # index + about; /private/ is disallowed, other.test is not fetched
+        self.assertNotIn("Secret", json.dumps(r))
+    def test_unreachable_host(self):
+        r = pa.audit("http://127.0.0.1:1/", delay=0, allow_private=True); self.assertIn("broken-link", codes(r))
+
+class Csv(unittest.TestCase):
+    def test_csv_export_and_formula_guard(self):
+        import csv
+        d = tempfile.mkdtemp(); good_site(d); w(d, "index.html", GOOD % ("Home", "", '<a href="=cmd.html">x</a>'))
+        out = os.path.join(d, "f.csv"); pa.main([d, "--delay", "0", "--csv", out])
+        rows = list(csv.reader(open(out, encoding="utf-8")))
+        self.assertEqual(rows[0][:5], ["severity", "code", "message", "page", "fix"]); self.assertTrue(len(rows) > 1)
+        for r in rows[1:]:
+            for c in r: self.assertFalse(c[:1] in "=+@")
+    def test_safe(self):
+        self.assertEqual(pa.safe("=1+1"), "'=1+1"); self.assertEqual(pa.safe("ok"), "ok")
+
+import socket, time, re as _re
+
+class HdrHandler(http.server.BaseHTTPRequestHandler):
+    routes = {}
+    def log_message(self, *a): pass
+    def do_GET(self):
+        r = self.routes.get(self.path.split("?")[0])
+        if r is None: self.send_response(404); self.end_headers(); return
+        status, headers, body = r
+        self.send_response(status)
+        for k, v in headers: self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+
+def serve(routes):
+    HdrHandler.routes = routes
+    s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), HdrHandler)
+    threading.Thread(target=s.serve_forever, daemon=True).start(); return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+PAGE = (GOOD % ("Home", "", '<script src="https://cdn.x.test/jquery-1.11.0.min.js"></script><a href="/go?next=https://evil.test/x">g</a><form><input name="q"></form>')).encode()
+
+class Standards(unittest.TestCase):
+    def test_headers_cookies_cors_and_exposed_files(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html"), ("Server", "nginx/1.18.0"), ("Set-Cookie", "sid=1"),
+                                      ("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Credentials", "true")], PAGE),
+                         "/.env": (200, [("Content-Type", "text/plain")], b"DB_PASSWORD=x\n"),
+                         "/.git/HEAD": (200, [("Content-Type", "text/html")], b"<html>soft 404</html>")})
+        try:
+            r = pa.audit(base + "/", delay=0, allow_private=True); c = codes(r)
+            for want in ["hdr-csp", "hdr-nosniff", "hdr-frame", "hdr-referrer", "hdr-permissions", "hdr-server", "cors-wildcard",
+                         "cookie-flags", "cookie-first-load", "exposed-file", "sri-missing", "old-library", "open-redirect", "form-label"]:
+                self.assertIn(want, c)
+            ex = [f for f in r["findings"] if f["code"] == "exposed-file"]
+            self.assertEqual(len(ex), 1)                      # .env only; soft-404 html for .git/HEAD ignored
+            self.assertTrue(all(f["standard"] and f["source"].startswith("https://") for f in r["findings"] if f["code"].startswith("hdr-")))
+        finally: s.shutdown()
+    def test_secure_site_has_no_header_findings(self):
+        h = [("Content-Type", "text/html"), ("Content-Security-Policy", "default-src 'self'"), ("X-Content-Type-Options", "nosniff"),
+             ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), ("Permissions-Policy", "camera=()")]
+        s, base = serve({"/": (200, h, (GOOD % ("Home", "", "")).encode())})
+        try: self.assertFalse([c for c in codes(pa.audit(base + "/", delay=0, allow_private=True)) if c.startswith(("hdr-", "cookie", "cors")) and c != "hdr-server"])
+        finally: s.shutdown()
+    def test_wcag_zoom_and_link_text(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        w(d, "index.html", GOOD.replace('width=device-width', 'width=device-width, user-scalable=no') % ("Home", "", '<a href="privacy.html">click here</a><a href="privacy.html"></a>'))
+        c = codes(pa.audit(d, delay=0)); self.assertIn("zoom-blocked", c); self.assertIn("link-text", c)
+    def test_strict_mode(self):
+        d = tempfile.mkdtemp(); good_site(d); w(d, "index.html", GOOD % ("Home", "", '<a href="privacy.html">p</a><img src="i.png" alt="x">'))
+        n = pa.audit(d, delay=0); s = pa.audit(d, delay=0, strict=True)
+        self.assertEqual(n["pass_threshold"], 80); self.assertEqual(s["pass_threshold"], 90)
+        self.assertLessEqual(s["score"], n["score"])
+        w(d, "bad.html", BAD); w(d, "index.html", GOOD % ("Home", "", '<a href="bad.html">b</a>'))
+        self.assertEqual(pa.main([d, "--delay", "0", "--strict"]), 1)
+    def test_report_cites_source_urls_and_escapes(self):
+        d = tempfile.mkdtemp(); good_site(d); w(d, "bad.html", BAD); w(d, "index.html", GOOD % ("Home", "", '<a href="bad.html">b</a>'))
+        h = pa.to_html(pa.audit(d, delay=0)); self.assertIn("https://www.w3.org/TR/WCAG22/", h); self.assertNotIn("javascript:", h)
+
+class Hardening(unittest.TestCase):
+    def test_cgnat_and_special_ranges_refused(self):
+        for ip in ["100.64.0.1", "100.127.255.254", "127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1", "::ffff:127.0.0.1", "0.0.0.0", "198.18.0.1", "240.0.0.1"]:
+            self.assertFalse(pa.ip_ok(ip, False), ip)
+        self.assertTrue(pa.ip_ok("93.184.216.34", False)); self.assertTrue(pa.ip_ok("100.64.0.1", True))
+    def test_resolution_happens_once_and_connects_to_pinned_ip(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html")], b"<html></html>"), "/robots.txt": (404, [], b"")})
+        calls = []; real = socket.getaddrinfo
+        def spy(host, *a, **k): calls.append(host); return real(host, *a, **k)
+        socket.getaddrinfo = spy
+        try:
+            src = pa.Source(base.replace("127.0.0.1", "localhost") + "/", delay=0, allow_private=True)
+            n_after_init = len([c for c in calls if c == "localhost"]); src.fetch(src.start); src.fetch(src.start + "x")
+            self.assertEqual(len([c for c in calls if c == "localhost"]), n_after_init)   # no lookups while fetching
+            self.assertTrue(set(src.ip) <= {"127.0.0.1", "::1"})
+        finally: socket.getaddrinfo = real; s.shutdown()
+    def test_total_deadline_stops_slow_drip(self):
+        srv = socket.socket(); srv.bind(("127.0.0.1", 0)); srv.listen(5); port = srv.getsockname()[1]
+        def drip():
+            while True:
+                try: c, _ = srv.accept()
+                except OSError: return
+                def run(c=c):
+                    try:
+                        c.recv(4096); c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\n\r\n")
+                        for _ in range(100): c.sendall(b"<p>x</p>"); time.sleep(0.3)
+                    except Exception: pass
+                threading.Thread(target=run, daemon=True).start()
+        threading.Thread(target=drip, daemon=True).start()
+        t0 = time.time()
+        src = pa.Source("http://127.0.0.1:%d/" % port, delay=0, allow_private=True, deadline=1.5)
+        st = src._get("http://127.0.0.1:%d/page" % port)[0]
+        srv.close()
+        self.assertEqual(st, 0); self.assertLess(time.time() - t0, 6)
+    def test_cross_host_redirect_label(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html")], (GOOD % ("Home", "", '<a href="/out">o</a>')).encode()),
+                         "/out": (302, [("Location", "http://elsewhere.invalid/x")], b"")})
+        try:
+            r = pa.audit(base + "/", delay=0, allow_private=True)
+            msgs = [f["message"] for f in r["findings"] if f["code"] == "broken-link"]
+            self.assertTrue(any("Redirect to another host, not followed" in m for m in msgs)); self.assertFalse(any("status 0" in m for m in msgs))
+        finally: s.shutdown()
+    def test_cache_is_capped(self):
+        d = tempfile.mkdtemp(); good_site(d); old = pa.CACHE_BUDGET; pa.CACHE_BUDGET = 100
+        try:
+            src = pa.Source(d, delay=0); src.fetch("/index.html"); src.fetch("/about.html"); self.assertLessEqual(src.cached, 100)
+        finally: pa.CACHE_BUDGET = old
+
+class V021(unittest.TestCase):
+    def test_query_variants_not_crawled_twice(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html")], (GOOD % ("Home", "", '<a href="/?a=1">x</a><a href="/?a=2">y</a><a href="/">z</a>')).encode())})
+        try: self.assertEqual(pa.audit(base + "/?utm=1", delay=0, allow_private=True)["pages"], 1)
+        finally: s.shutdown()
+    def test_ipv6_special_ranges_refused(self):
+        for ip in ["64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "fec0::1", "ff02::1", "2002:7f00:1::", "fc00::1", "2001::1"]:
+            self.assertFalse(pa.ip_ok(ip, False), ip)
+        self.assertTrue(pa.ip_ok("2606:4700:4700::1111", False)); self.assertTrue(pa.ip_ok("64:ff9b::808:808", False))
+    def test_redirect_loop_wording(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html")], (GOOD % ("Home", "", '<a href="/loop">l</a>')).encode()),
+                         "/loop": (302, [("Location", "/loop")], b"")})
+        try:
+            m = [f["message"] for f in pa.audit(base + "/", delay=0, allow_private=True)["findings"] if f["code"] == "broken-link"]
+            self.assertTrue(any("Redirect loop or too many redirects" in x for x in m), m)
+        finally: s.shutdown()
+    def test_sri_on_analytics_hosts_skipped_and_low(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        w(d, "index.html", GOOD % ("Home", "", '<script src="https://cloud.umami.is/script.js"></script><script src="https://cdn.x.test/lib-1.0.js"></script><a href="privacy.html">p</a>'))
+        f = [x for x in pa.audit(d, delay=0)["findings"] if x["code"] == "sri-missing"]
+        self.assertEqual(len(f), 1); self.assertEqual(f[0]["severity"], "low"); self.assertIn("cdn.x.test", f[0]["message"])
+    def test_total_deadline_stops_crawl(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        r = pa.audit(d, delay=0, total_deadline=-1); self.assertEqual(r["pages"], 0)
+    def test_ipv6_unreachable_falls_back(self):
+        got = []
+        class C:
+            pass
+        real = pa.socket.create_connection
+        def fake(addr, timeout=None):
+            got.append(addr[0])
+            if addr[0] == "::2": raise OSError("unreachable")
+            raise OSError("stop")
+        pa.socket.create_connection = fake
+        try:
+            with self.assertRaises(OSError): pa._connect(["::2", "192.0.2.1"], 80, 1)
+        finally: pa.socket.create_connection = real
+        self.assertEqual(got, ["::2", "192.0.2.1"])
+
+class V022(unittest.TestCase):
+    def test_unreachable_start_page_fails(self):
+        r = pa.audit("http://127.0.0.1:1/", delay=0, allow_private=True)
+        self.assertEqual(r["pages"], 0); self.assertFalse(r["passed"]); self.assertEqual(r["score"], 0)
+        self.assertEqual(pa.main(["http://127.0.0.1:1/", "--allow-private", "--delay", "0"]), 1)
+    def test_empty_folder_fails(self):
+        r = pa.audit(tempfile.mkdtemp(), delay=0); self.assertFalse(r["passed"])
+
+if __name__ == "__main__": unittest.main()
