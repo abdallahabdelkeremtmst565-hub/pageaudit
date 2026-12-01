@@ -1,4 +1,4 @@
-# PageAudit 0.2.2
+# PageAudit 0.2.3
 
 Local, passive, privacy-first site audit. One Python file, standard library only, no account, no upload.
 
@@ -13,7 +13,8 @@ Every finding in the report carries its standard, rule and a link to the public 
 
 | Area | Checks | Source |
 |---|---|---|
-| Accessibility (WCAG 2.2) | 1.1.1 image alt, 3.1.1 page language, 2.4.2 page title, 1.4.4 zoom not blocked, 3.3.2/4.1.2 form labels, 2.4.4 link text, 1.3.1 one h1 | https://www.w3.org/TR/WCAG22/ |
+| Accessibility (WCAG 2.2) | 1.1.1 image alt, 3.1.1 page language, 2.4.2 page title, 1.4.4 zoom not blocked, 3.3.2/4.1.2 form labels, 2.4.4 link text | https://www.w3.org/TR/WCAG22/ |
+| PageAudit heuristics (this tool's own rules, NOT standards failures) | one h1 per page, title length 10-70, meta description length 50-160 | findings carry kind: heuristic |
 | SEO (Lighthouse audits, Google Search Essentials) | document-title, meta-description, canonical, viewport, is-crawlable, http-status-code, robots.txt, sitemap, unique titles | https://developer.chrome.com/docs/lighthouse/seo/ and https://developers.google.com/search/docs/essentials |
 | Link previews | og:title, og:image | https://ogp.me/ |
 | Secure headers (OWASP) | HSTS, CSP, X-Content-Type-Options, X-Frame-Options / frame-ancestors, Referrer-Policy, Permissions-Policy, version disclosure | https://owasp.org/www-project-secure-headers/ |
@@ -21,7 +22,10 @@ Every finding in the report carries its standard, rule and a link to the public 
 | Privacy signals (GDPR / ePrivacy) | known trackers, cookies set on first load, privacy notice link, third-party hosts | https://eur-lex.europa.eu/eli/dir/2002/58/oj (Art. 5(3)) and https://eur-lex.europa.eu/eli/reg/2016/679/oj |
 | Core Web Vitals causes | image width/height (CLS), render-blocking scripts, page and image weight (LCP) | https://web.dev/articles/cls and https://web.dev/articles/lcp |
 
-Core Web Vitals themselves (LCP, INP, CLS) cannot be measured offline, so only their known causes are checked. These are simple rules mapped to public standards, not a certification or a penetration test.
+Core Web Vitals themselves (LCP, INP, CLS) cannot be measured offline, so only their known causes are checked. These are simple rules mapped to public standards, not a certification or a penetration test. Findings labeled "PageAudit heuristic" are this tool's own rules of thumb; a missing single h1 is not a WCAG failure.
+
+## Folder mode and URL mode
+Pointed at a folder, PageAudit reads only inside it (realpath-checked) and audits the static files: per-page checks all run; checks that need a live server (secure headers, cookies, CORS, exposed files) are skipped and shown as not run. robots.txt and sitemap.xml are read from the folder when present. Pointed at a URL it crawls same-origin pages only, obeys robots.txt (RFC 9309: 4xx means no restrictions, 5xx means full disallow, a network error is reported as such), checks response headers and probes a short list of sensitive paths with one polite GET each. Credentials in a URL (http://user:pass@host/) are used for the connection but never echoed in reports.
 
 ## Safety and politeness
 - At most 60 extra link checks per run (links to pages beyond the crawl cap), and a 300 s total deadline (--deadline).
@@ -34,7 +38,7 @@ Core Web Vitals themselves (LCP, INP, CLS) cannot be measured offline, so only t
 Notes: pages are identified by scheme, host and path, so query-only variants (?a=1, ?a=2) are fetched once, without their query. If the start page cannot be fetched, nothing was audited: the score is 0 and the run fails.
 
 ## Score
-100 minus 8 per high, 3 per medium, 1 per low finding; each check counts at most 3 times. `--strict`: 10 / 4 / 2 and a pass mark of 90.
+100 minus 8 per high, 3 per medium, 1 per low finding; each check counts at most 3 times. `--strict`: 10 / 4 / 2 and a pass mark of 90. The score is PageAudit's own weighted signal over the checks it ran, not a standards-conformance score.
 
 ## Tests
-`python test.py` (35 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
+`python test.py` (43 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
