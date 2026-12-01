@@ -1,0 +1,40 @@
+# PageAudit 0.2.2
+
+Local, passive, privacy-first site audit. One Python file, standard library only, no account, no upload.
+
+    python pageaudit.py ./my-site                     # a folder of static files
+    python pageaudit.py https://example.com --html report.html --csv findings.csv
+    python pageaudit.py https://example.com --strict  # heavier weights, pass mark 90 (normal: 80)
+
+Exit code is 1 when the score is under the pass mark (or under --fail-under), so it works in CI.
+
+## What it checks, and against which standard
+Every finding in the report carries its standard, rule and a link to the public source.
+
+| Area | Checks | Source |
+|---|---|---|
+| Accessibility (WCAG 2.2) | 1.1.1 image alt, 3.1.1 page language, 2.4.2 page title, 1.4.4 zoom not blocked, 3.3.2/4.1.2 form labels, 2.4.4 link text, 1.3.1 one h1 | https://www.w3.org/TR/WCAG22/ |
+| SEO (Lighthouse audits, Google Search Essentials) | document-title, meta-description, canonical, viewport, is-crawlable, http-status-code, robots.txt, sitemap, unique titles | https://developer.chrome.com/docs/lighthouse/seo/ and https://developers.google.com/search/docs/essentials |
+| Link previews | og:title, og:image | https://ogp.me/ |
+| Secure headers (OWASP) | HSTS, CSP, X-Content-Type-Options, X-Frame-Options / frame-ancestors, Referrer-Policy, Permissions-Policy, version disclosure | https://owasp.org/www-project-secure-headers/ |
+| Passive attack surface (CWE) | mixed content CWE-319, missing SRI CWE-353, exposed .git/.env CWE-538 (one polite GET each, content-checked), cookie flags CWE-614/1004/1275, CORS wildcard with credentials CWE-942, open-redirect link pattern CWE-601, outdated JS libraries CWE-1104 (jQuery, Bootstrap, lodash, Moment.js, AngularJS), clickjacking CWE-1021 | https://cwe.mitre.org/ |
+| Privacy signals (GDPR / ePrivacy) | known trackers, cookies set on first load, privacy notice link, third-party hosts | https://eur-lex.europa.eu/eli/dir/2002/58/oj (Art. 5(3)) and https://eur-lex.europa.eu/eli/reg/2016/679/oj |
+| Core Web Vitals causes | image width/height (CLS), render-blocking scripts, page and image weight (LCP) | https://web.dev/articles/cls and https://web.dev/articles/lcp |
+
+Core Web Vitals themselves (LCP, INP, CLS) cannot be measured offline, so only their known causes are checked. These are simple rules mapped to public standards, not a certification or a penetration test.
+
+## Safety and politeness
+- At most 60 extra link checks per run (links to pages beyond the crawl cap), and a 300 s total deadline (--deadline).
+- Passive only: GET requests to the site you name, never payloads or probes. Same origin only; cross-host redirects are reported, not followed. robots.txt is obeyed, including for the exposed-file checks.
+- Default 0.5 s between requests (use --delay 1 on sites you do not own), 50 pages by default, 500 hard cap, 15 s total deadline per fetch, 5 MB per body, 40 MB cache budget.
+- SSRF guard: the host is resolved once, every answer must be a public (is_global) address, and the connection goes to that validated IP, so DNS rebinding cannot swap it. localhost/LAN needs --allow-private (your own preview).
+- Folder mode cannot read outside the folder. The HTML report escapes page text. CSV export neutralises formula cells.
+- Only audit sites you own or have permission to test. Passive does not mean unwatched: the site owner will see the requests.
+
+Notes: pages are identified by scheme, host and path, so query-only variants (?a=1, ?a=2) are fetched once, without their query. If the start page cannot be fetched, nothing was audited: the score is 0 and the run fails.
+
+## Score
+100 minus 8 per high, 3 per medium, 1 per low finding; each check counts at most 3 times. `--strict`: 10 / 4 / 2 and a pass mark of 90.
+
+## Tests
+`python test.py` (35 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
