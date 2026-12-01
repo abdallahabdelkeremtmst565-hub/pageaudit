@@ -255,4 +255,112 @@ class V022(unittest.TestCase):
     def test_empty_folder_fails(self):
         r = pa.audit(tempfile.mkdtemp(), delay=0); self.assertFalse(r["passed"])
 
+class Pally66a6882(unittest.TestCase):
+    """Robots failure modes, query-variant request counting, CSV whitespace cells, crawl limits,
+    heuristic-vs-standards labeling."""
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp(); good_site(cls.d)
+        cls.s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(Quiet, directory=cls.d))
+        cls.port = cls.s.server_address[1]; threading.Thread(target=cls.s.serve_forever, daemon=True).start()
+    @classmethod
+    def tearDownClass(cls): cls.s.shutdown()
+
+    def _with_robots(self, handler):
+        d = tempfile.mkdtemp(); good_site(d)
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d/" % s.server_address[1]
+
+    def test_robots_500_disallows_everything(self):
+        class H(Quiet):
+            def do_GET(self):
+                body = b"<html><head><title>x</title></head></html>"
+                if self.path == "/robots.txt":
+                    self.send_response(500); self.end_headers(); self.wfile.write(b"err"); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(body)
+        s, url = self._with_robots(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["pages"], 0)
+            self.assertTrue(any("disallow" in f["message"].lower() for f in r["findings"]))
+        finally: s.shutdown()
+
+    def test_robots_404_allows_crawl(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1></body></html>')
+        s, url = self._with_robots(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["pages"], 1)   # crawled despite missing robots.txt
+            self.assertTrue(any(f["code"] == "robots" and "404" in f["message"] for f in r["findings"]))
+        finally: s.shutdown()
+
+    def test_query_variants_fetched_once(self):
+        hits = []
+        class H(Quiet):
+            def do_GET(self):
+                hits.append(self.path)
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1><a href="/?a=1">1</a><a href="/?a=2">2</a></body></html>')
+        s, url = self._with_robots(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(hits.count("/"), 1, hits)   # /?a=1 and /?a=2 normalize to / : one fetch, not three
+            self.assertEqual(r["pages"], 1)
+        finally: s.shutdown()
+
+    def test_csv_cells_with_leading_whitespace_and_newlines_are_forced_text(self):
+        self.assertEqual(pa.safe(" hello"), "' hello")
+        self.assertEqual(pa.safe("\nhello"), "'\nhello")
+        self.assertEqual(pa.safe("\thello"), "'\thello")
+        self.assertEqual(pa.safe("plain"), "plain")
+        import csv as _csv, io as _io
+        b = _io.StringIO(); wr = _csv.writer(b, lineterminator="\n")
+        wr.writerow([pa.safe(" lead"), pa.safe("line1\nline2")])
+        rows = list(_csv.reader(_io.StringIO(b.getvalue())))
+        self.assertEqual(rows[0][0], "' lead"); self.assertEqual(rows[0][1], "line1\nline2")   # quotes preserve the newline
+
+    def test_crawl_deadline_stops_the_audit(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        links = "".join('<a href="p%d.html">p</a>' % i for i in range(50))
+        w(d, "index.html", GOOD % ("Home", "", links))
+        for i in range(50): w(d, "p%d.html" % i, GOOD % ("P%d" % i, "", ""))
+        r = pa.audit(d, delay=0, total_deadline=0)
+        self.assertEqual(r["pages"], 0)   # deadline already spent: nothing crawled, never a good score
+        self.assertEqual(r["score"], 0)
+
+    def test_link_check_limit(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        links = "".join('<a href="q%d.dat">q</a>' % i for i in range(30))   # .dat links are not crawled as pages
+        w(d, "index.html", GOOD % ("Home", "", links))   # all targets missing: each needs a fresh fetch to judge
+        r = pa.audit(d, delay=0, max_link_checks=5)
+        self.assertLessEqual(sum(1 for f in r["findings"] if f["code"] == "broken-link"), 5 + 1)   # the cap bounds fresh fetches; start-page check may add one
+
+    def test_userinfo_never_reaches_reports(self):
+        r = pa.audit("http://user:sekret@127.0.0.1:%d/" % self.port, delay=0, allow_private=True)
+        blob = __import__("json").dumps(r) + pa.to_html(r)
+        self.assertNotIn("sekret", blob)
+        self.assertNotIn("user@", blob)
+        self.assertIn("127.0.0.1", r["target"])
+        self.assertEqual(pa.public_target("http://u:p@x.test:8080/a?b=c"), "http://x.test:8080/a?b=c")
+
+    def test_heuristics_are_labeled_not_standards(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        w(d, "index.html", '<html lang="en"><head><title>Hi</title><meta name="viewport" content="x"></head><body><h1>a</h1><h1>b</h1></body></html>')
+        r = pa.audit(d, delay=0)
+        h1 = next(f for f in r["findings"] if f["code"] == "h1")
+        self.assertEqual(h1["kind"], "heuristic")
+        self.assertEqual(h1["standard"], "PageAudit heuristic")
+        self.assertNotIn("1.3.1", h1["rule"])
+        wcag = [f for f in r["findings"] if f["standard"].startswith("WCAG")]
+        self.assertTrue(all(f["kind"] == "standards" for f in wcag))
+        self.assertIn("own weighted signal", r["score_note"])
+        self.assertIn("heuristic", pa.to_html(r))
+
+
 if __name__ == "__main__": unittest.main()
