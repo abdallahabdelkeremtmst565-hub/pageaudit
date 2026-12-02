@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.10"
+__version__ = "0.2.11"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -273,14 +273,15 @@ SENSITIVE_PARAMS = {"token", "key", "api_key", "apikey", "api-key", "secret", "c
                     "refresh_token", "id_token", "signature", "sig", "jwt", "credential", "private_key", "assertion", "otp", "pin"}
 def _sensitive(k):
     """Sensitivity rules applied to the full decoded key, the base name before any "[", every bracket segment
-    (user[password], a[b][c]) and every underscore/dash compound segment (x_state, x-nonce)."""
+    (user[password], a[b][c], a bare "[token]") and every underscore/dash/dot/colon compound segment
+    (x_state, x-nonce, x.state, user:password)."""
     k = k.lower()
     def hit(s):
         return (s in SENSITIVE_PARAMS or s.startswith(("sig", "signature"))
                 or s.endswith(("token", "key")))   # plain suffix: csrfmiddlewaretoken/requesttoken carry no separator; over-redacting is the safe direction
     if hit(k): return True
-    parts = [s for s in re.split(r"[\[\]_\-]+", k) if s]
-    return len(parts) > 1 and any(hit(s) for s in parts)
+    parts = [s for s in re.split(r"[\[\]_.\-:]+", k) if s]
+    return len(parts) > 1 and any(hit(s) for s in parts) or (len(parts) == 1 and parts[0] != k and hit(parts[0]))
 def _redact_pairs(text):
     """Redact sensitive values in a query or fragment string. Splits on & AND ; (both are separators in the wild;
     parse_qsl alone misses ;). Byte-identical when nothing is redacted; on a rebuild every name/value is re-quoted
