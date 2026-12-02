@@ -44,4 +44,4 @@ Notes: pages are identified by scheme, host and path, so query-only variants (?a
 100 minus 8 per high, 3 per medium, 1 per low finding; each check counts at most 3 times. `--strict`: 10 / 4 / 2 and a pass mark of 90. The score is PageAudit's own weighted signal over the checks it ran, not a standards-conformance score.
 
 ## Tests
-`python test.py` (92 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
+`python test.py` (95 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
