@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.22"
+__version__ = "0.2.24"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -535,13 +535,19 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
         else: why = "robots.txt disallows this agent"
         findings.append(F("high", "robots", "Nothing crawled: " + why, "/", "Fix /robots.txt or allow the audit agent"))
         findings.sort(key=lambda f: f["severity"])
+        comp = compliance(findings, 0, True, ran_site={"robots"})   # the crawl stopped at robots: only the robots check itself ran - sitemap, headers, cookies and the exposed-file probes never did (Pally v0.2.22)
+        lims = []
+        if src.robots_status == 429: lims.append("Incomplete run: robots.txt answered 429 Too Many Requests; retry later.")
+        lims.append("The crawl stopped at robots.txt: only the robots check ran; sitemap, security headers, cookies and sensitive-file probes were not checked.")
+        lims += ["Not checked in this run: %s." % fam for fam, v in comp.items() if v is None]
         if not full_urls: redact_findings(findings)
         return {"tool": "PageAudit " + __version__, "target": public_target(target) if full_urls else redact_target(target), "mode": "strict" if strict else "normal",
                 "pass_threshold": PASS_STRICT if strict else PASS_NORMAL, "passed": None if src.robots_status == 429 else False, "pages": 0,
                 "score": None if src.robots_status == 429 else 0, "status": "incomplete" if src.robots_status == 429 else "complete", "findings": findings,
                 "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
-                "compliance": compliance(findings, 0, True, ran_site={"robots"}),   # the crawl stopped at robots: only the robots check itself ran - sitemap, headers, cookies and the exposed-file probes never did (Pally v0.2.22)
+                "compliance": comp,
                 "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
+                "limitations": lims, "full_urls": full_urls,
                 "score_note": SCORE_NOTE}
     extra_ext = tuple("." + e.lower().lstrip(".") for e in include_ext)
     queue, seen = [src.start], {norm(src.start, crawl_queries)}
@@ -677,16 +683,30 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
         if pages and h0 is not None: check_headers(h0, https, "/", findings)   # zero pages audited (e.g. a 429): the audit is incomplete, and grading headers it never really saw is noise (Pally)
         cookies_first = [c.split("=", 1)[0] for c in (h0.get_all("Set-Cookie") or [])] if pages and h0 is not None else []
         if cookies_first: findings.append(F("medium", "cookie-first-load", "Cookie(s) set on first load, before any consent: " + ", ".join(cookies_first[:4]), "/", "Set only strictly necessary cookies before consent"))
+        exposed_done = True
         for path, rx in EXPOSED:      # one polite GET each, public paths only
             u = base + path
             if not src.robots.can_fetch(UA, u): continue
             st2, b2, ct2 = src._get(u)
-            if st2 == 0: break              # timed out: stop probing
+            if st2 == 0:
+                exposed_done = False
+                findings.append(F("low", "unverified-page", "Sensitive-file probes stopped early: the server stopped answering (timed out), so the remaining paths were not verified - this means neither exposed nor clean.", None, "Retry the audit later or check why the server hangs"))   # a timeout is not a pass, same as the 429 branch (cyber v0.2.23)
+                break
+            if st2 == 429:
+                exposed_done = False
+                findings.append(F("low", "unverified-page", "Sensitive-file probes stopped early: the server rate-limited the check (429 Too Many Requests), so the remaining paths were not verified - this means neither exposed nor clean.", None, "Retry the audit later or check the site's rate limiting"))   # a 429 is not a pass (cyber v0.2.22)
+                break
             if st2 == 200 and "html" not in ct2.lower() and rx.search(b2[:2000]):
                 findings.append(F("high", "exposed-file", "Sensitive file is publicly readable: " + path, path, "Remove it from the web root"))
     else:
         s = src.fetch("/sitemap.xml")[0]; r = src.fetch("/robots.txt")[0]
-    if s != 200: findings.append(F("medium", "sitemap", "No sitemap.xml", None, "Publish /sitemap.xml"))
+        exposed_done = True
+    sitemap_unverified = None
+    if s == 429: sitemap_unverified = "the server rate-limited the check (429 Too Many Requests)"
+    elif s == -2: sitemap_unverified = "robots.txt disallows fetching it"
+    elif s is None or s <= 0: sitemap_unverified = "the fetch failed (network error or timeout)"
+    if sitemap_unverified: findings.append(F("low", "unverified-page", "sitemap.xml could not be verified: %s; this does not mean there is no sitemap." % sitemap_unverified, None, "Retry later or check /sitemap.xml by hand"))   # a failed fetch is not a missing sitemap (cyber v0.2.22)
+    elif s != 200: findings.append(F("medium", "sitemap", "No sitemap.xml", None, "Publish /sitemap.xml"))
     if src.kind == "url": r = src.robots_status   # the crawl's own fetch may be robots-blocked; use the real status
     if r == 404: findings.append(F("low", "robots", "No robots.txt (404): the site places no crawl restrictions", None, "Publish /robots.txt"))
     elif 500 <= (r or 0) < 600: findings.append(F("medium", "robots", "robots.txt unavailable (status %s): treated as disallow-all for this crawl (RFC 9309)" % r, None, "Check the server error on /robots.txt"))
@@ -702,14 +722,28 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     if rate_limited: score = None              # a rate-limited start page is not a 0: the audit is incomplete (Pally)
     findings.sort(key=lambda f: ({"high": 0, "medium": 1, "low": 2}[f["severity"]], f["code"], f["page"] or ""))
     need = PASS_STRICT if strict else PASS_NORMAL
+    if src.kind == "url":
+        site_ran = {"robots"}   # robots is consulted for every URL audit; everything else only counts when it truly ran (Pally v0.2.23)
+        if sitemap_unverified is None: site_ran.add("sitemap")
+        if exposed_done: site_ran.add("exposed-file")
+        if pages: site_ran.add("privacy-link")
+        if pages and h0 is not None: site_ran.update({"hdr-hsts", "hdr-csp", "hdr-nosniff", "hdr-frame", "hdr-referrer", "hdr-permissions", "hdr-server", "cors-wildcard", "cookie-flags", "cookie-first-load"})
+    else:
+        site_ran = {"robots", "sitemap", "privacy-link"}   # a folder audit runs no HTTP probes (Pally v0.2.22)
+    comp = compliance(findings, len(pages), src.kind == "url", ran_site=site_ran)
+    lims = []
+    if rate_limited: lims.append("Incomplete run: the server rate-limited the audit (429 Too Many Requests); pages and checks it never reached are absent from this report, not passed.")
+    if sitemap_unverified: lims.append("sitemap.xml was not verified (%s); 'no sitemap' was not concluded." % sitemap_unverified)
+    if not exposed_done: lims.append("Sensitive-file probes stopped early (rate limiting or timeout); the remaining paths were not verified.")
+    lims += ["Not checked in this run: %s." % fam for fam, v in comp.items() if v is None]
     if not full_urls: redact_findings(findings)
     return {"tool": "PageAudit " + __version__, "target": public_target(target) if full_urls else redact_target(target), "mode": "strict" if strict else "normal",
             "pass_threshold": need, "passed": (None if rate_limited else score >= need and len(pages) > 0), "pages": len(pages), "score": score,
             "status": "incomplete" if rate_limited else "complete", "findings": findings,
             "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
-            "compliance": compliance(findings, len(pages), src.kind == "url",   # a folder audit runs no HTTP probes: exposed-file/header/cookie checks never happen there (Pally v0.2.22)
-                                     None if src.kind == "url" else {"robots", "sitemap", "privacy-link"}),
+            "compliance": comp,
             "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
+            "limitations": lims, "full_urls": full_urls,
             "score_note": SCORE_NOTE}
 
 
@@ -727,11 +761,14 @@ h1{font-size:24px}.top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}.
 .k{background:#fff;border:1px solid #e3e3e8;border-radius:10px;padding:10px 16px}table{width:100%%;border-collapse:collapse;background:#fff;border-radius:10px;overflow:hidden;margin-top:16px}
 td,th{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:13px}.pg{color:#555;word-break:break-word}
 .sv{font-size:12px;padding:1px 8px;border-radius:99px;color:#fff}.high{background:#c62828}.medium{background:#b26a00}.low{background:#607d8b}
-.mut{color:#666;font-size:13px}</style></head><body><main><h1>PageAudit report</h1><div class="mut">%s &middot; %d page(s) &middot; %s mode &middot; %s</div>
+.mut{color:#666;font-size:13px}.warn{color:#c62828;border:1px solid #c62828;border-radius:10px;padding:8px 12px;background:#fff}</style></head><body><main><h1>PageAudit report</h1><div class="mut">%s &middot; %d page(s) &middot; %s mode &middot; %s</div>
 <div class="top"><div class="score" title="PageAudit's own weighted signal, not a standards-conformance score">%s</div><div class="k"><b>%s</b> (pass at %d)</div><div class="k"><b>%d</b> high</div><div class="k"><b>%d</b> medium</div><div class="k"><b>%d</b> low</div></div>
 <table><tr><th>Severity</th><th>Finding</th><th>Page</th><th>Standard / rule</th><th>Fix</th></tr>%s</table>
+%s%s
 <p class="mut">Passive checks only: simple rules mapped to public standards, read them as prompts, not as a certification. The score is PageAudit's own weighted signal, not a standards-conformance score. Findings labeled \"PageAudit heuristic\" are this tool's own rules of thumb, not failures of any published standard. Core Web Vitals (LCP, INP, CLS) cannot be measured offline; only their known causes are checked. Everything ran on this machine.</p></main></body></html>""" % (
-        col, e(r["target"]), r["pages"], r["mode"], e(r["tool"]), score_txt, verdict, r["pass_threshold"], c["high"], c["medium"], c["low"], rows)
+        col, e(r["target"]), r["pages"], r["mode"], e(r["tool"]), score_txt, verdict, r["pass_threshold"], c["high"], c["medium"], c["low"], rows,
+        ('<p class="warn"><b>Privacy:</b> this report keeps full URLs (--full-urls): query strings in it may contain tokens or other secrets. Share it like a password.</p>' if r.get("full_urls") else ""),
+        ("" if not r.get("limitations") else '<ul class="mut"><li><b>Limitations of this run:</b></li>' + "".join("<li>%s</li>" % e(x) for x in r["limitations"]) + "</ul>"))
 
 
 def safe(v):
