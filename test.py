@@ -1102,7 +1102,8 @@ class V0221(unittest.TestCase):
             self.assertFalse(any(f["code"].startswith("hdr-") or f["code"] == "cookie-first-load" for f in r["findings"]))   # gated, as before
             self.assertIsNone(r["compliance"]["OWASP secure headers"])   # not 9/9 passed: the checks never ran
             self.assertIsNone(r["compliance"]["GDPR/ePrivacy signals"])
-            self.assertEqual(r["compliance"]["Lighthouse/Search SEO"]["run"], 2)   # robots/sitemap really were fetched
+            self.assertEqual(r["compliance"]["Lighthouse/Search SEO"]["run"], 1)   # robots really was fetched; the sitemap fetch 429ed, so it is unverified, not run (v0.2.23)
+            self.assertTrue(any(f["code"] == "unverified-page" and "sitemap" in f["message"] for f in r["findings"]))
         finally: s.shutdown(); s.server_close()
         c = pa.compliance([], 0, True)   # the fabricated 100% directly: header families are None, fetched checks stay graded
         self.assertIsNone(c["OWASP secure headers"]); self.assertIsNone(c["GDPR/ePrivacy signals"])
@@ -1159,5 +1160,73 @@ class EarlyExitCompliance(unittest.TestCase):
         r = pa.audit(d, delay=0)
         cwe = r["compliance"]["CWE passive surface"]
         self.assertEqual(cwe["run"], 4 * r["pages"])   # exposed-file probes are HTTP-only: not counted for a folder
+
+class ReportTransparency(unittest.TestCase):
+    """Pally v0.2.23: the report carries its own limitations and the --full-urls privacy warning; robots-404 and
+    start-page-429 runs grade only the checks that truly ran; a 429 on /sitemap.xml or on the sensitive-file probes
+    is reported as unverified, never as 'no sitemap' or a passed probe."""
+    CLEAN = b'<html lang="en"><head><title>Home</title><meta name="viewport" content="width=device-width"><meta name="description" content="a clean page"><link rel="canonical" href="/"></head><body><h1>Home</h1></body></html>'
+    def test_robots_404_grades(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html")], self.CLEAN),
+                         "/robots.txt": (404, [], b""),
+                         "/sitemap.xml": (200, [("Content-Type", "application/xml")], b'<?xml version="1.0"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"></urlset>')})
+        try:
+            r = pa.audit(base + "/", delay=0, allow_private=True)
+            self.assertEqual(r["compliance"]["Lighthouse/Search SEO"], {"run": 8, "passed": 7, "pct": 87.5})   # 6 page checks + robots + sitemap; the 404 robots file is the one failure
+            self.assertEqual(r["compliance"]["CWE passive surface"], {"run": 5, "passed": 5, "pct": 100.0})
+            self.assertTrue(any(f["code"] == "robots" and "404" in f["message"] for f in r["findings"]))
+        finally: s.shutdown(); s.server_close()
+    def test_start_429_grades(self):
+        routes = {"/": (429, [], b""), "/robots.txt": (404, [], b""), "/sitemap.xml": (429, [], b"")}
+        for p, _rx in pa.EXPOSED: routes[p] = (429, [], b"")
+        s, base = serve(routes)
+        try:
+            r = pa.audit(base + "/", delay=0, allow_private=True)
+            self.assertEqual(r["status"], "incomplete"); self.assertIsNone(r["passed"]); self.assertIsNone(r["score"])
+            self.assertEqual(r["compliance"]["Lighthouse/Search SEO"], {"run": 1, "passed": 0, "pct": 0.0})   # robots ran (404: failed); the rate-limited sitemap is not graded
+            for fam in ("CWE passive surface", "OWASP secure headers", "GDPR/ePrivacy signals", "WCAG 2.2 (partial)"):
+                self.assertIsNone(r["compliance"][fam], fam)   # pages 0 and the probes 429ed: nothing else ran
+            self.assertFalse(any(f["code"] == "sitemap" for f in r["findings"]))   # never "No sitemap.xml" on a 429
+            self.assertTrue(any(f["code"] == "unverified-page" and "sitemap" in f["message"] for f in r["findings"]))
+            self.assertTrue(any("Sensitive-file probes stopped early" in f["message"] for f in r["findings"]))
+            import contextlib, io as _io
+            with contextlib.redirect_stdout(_io.StringIO()):
+                rc = pa.main([base + "/", "--allow-private", "--delay", "0"])
+            self.assertEqual(rc, 2)   # incomplete, never a pass/fail
+        finally: s.shutdown(); s.server_close()
+    def test_exposed_probe_timeout_is_unverified_not_passed(self):
+        # cyber v0.2.23: a probe that TIMES OUT used to break the loop without marking exposed_done, so CWE counted
+        # exposed-file as run+passed with no unverified finding and no limitation line.
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                if self.path == "/sitemap.xml": self.send_response(404); self.end_headers(); return
+                if self.path == "/": b = ReportTransparency.CLEAN; self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
+                time.sleep(30)   # every sensitive path hangs
+            def log_message(self, *a): pass
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        try:
+            r = pa.audit("http://127.0.0.1:%d/" % s.server_address[1], delay=0, allow_private=True, deadline=2)
+            cwe = r["compliance"]["CWE passive surface"]
+            self.assertEqual(cwe["run"], 4 * r["pages"])   # exposed-file NOT counted as run+passed
+            self.assertTrue(any("stopped early" in f["message"] and "timed out" in f["message"] for f in r["findings"]))
+            self.assertTrue(any("Sensitive-file probes stopped early" in x for x in r["limitations"]))
+        finally: s.shutdown(); s.server_close()
+    def test_report_lists_limitations_and_full_urls_warning(self):
+        s, base = serve({"/": (200, [("Content-Type", "text/html")], self.CLEAN), "/robots.txt": (404, [], b"")})
+        try:
+            r = pa.audit(base + "/?token=secret123", delay=0, allow_private=True, full_urls=True)
+            self.assertTrue(r["full_urls"]); self.assertIsInstance(r["limitations"], list)
+            page = pa.to_html(r)
+            self.assertIn("secret123", page); self.assertIn("Share it like a password", page)   # full URLs kept AND the warning rides along
+            r2 = pa.audit(base + "/?token=secret123", delay=0, allow_private=True)
+            page2 = pa.to_html(r2)
+            self.assertNotIn("secret123", page2); self.assertNotIn("Share it like a password", page2)   # default redacts and stays quiet
+            d = tempfile.mkdtemp(); good_site(d)
+            rd = pa.audit(d, delay=0)
+            self.assertTrue(any("OWASP secure headers" in x for x in rd["limitations"]))   # unrun families are named in the report itself
+            self.assertIn("Not checked in this run", pa.to_html(rd))
+        finally: s.shutdown(); s.server_close()
 
 if __name__ == "__main__": unittest.main()
