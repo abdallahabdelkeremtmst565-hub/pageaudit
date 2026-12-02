@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.21"
+__version__ = "0.2.22"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -508,14 +508,19 @@ FAMILIES = {
  "Core Web Vitals causes": (["img-size", "render-blocking", "page-weight", "image-weight"], []),
 }
 
-def compliance(findings, pages, is_url):
+def compliance(findings, pages, is_url, ran_site=None):
+    """ran_site: the site-wide check codes that actually RAN (None = all of them). A family whose checks never ran is
+    None, never a graded 0/0 - and a check that never ran is never counted as passed (Pally v0.2.22: an early robots
+    stop used to show SEO 1/2 and CWE 1/1 although the sitemap fetch and the exposed-file probes never happened)."""
     out = {}
     for fam, (pp, site) in FAMILIES.items():
         if fam == "OWASP secure headers" and (not is_url or pages == 0): out[fam] = None; continue   # headers need a live server AND at least one audited page: zero pages means they were gated off, not passed (Pally v0.2.21)
         if fam == "GDPR/ePrivacy signals" and pages == 0: out[fam] = None; continue   # its site checks (first-load cookie, privacy link) need an audited page too
-        run = pages * len(pp) + len(site)
-        bad = len({(f["code"], f["page"] if f["code"] in pp else None) for f in findings if f["code"] in pp or f["code"] in site})
-        out[fam] = {"run": run, "passed": max(0, run - bad), "pct": round(100 * max(0, run - bad) / run, 1) if run else None}
+        site_ran = site if ran_site is None else [c for c in site if c in ran_site]
+        run = pages * len(pp) + len(site_ran)
+        if run == 0: out[fam] = None; continue   # nothing in this family ran (early exit or wrong mode): None, not a grade
+        bad = len({(f["code"], f["page"] if f["code"] in pp else None) for f in findings if f["code"] in pp or f["code"] in site_ran})
+        out[fam] = {"run": run, "passed": max(0, run - bad), "pct": round(100 * max(0, run - bad) / run, 1)}
     return out
 
 
@@ -535,7 +540,7 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
                 "pass_threshold": PASS_STRICT if strict else PASS_NORMAL, "passed": None if src.robots_status == 429 else False, "pages": 0,
                 "score": None if src.robots_status == 429 else 0, "status": "incomplete" if src.robots_status == 429 else "complete", "findings": findings,
                 "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
-                "compliance": compliance(findings, 0, True),
+                "compliance": compliance(findings, 0, True, ran_site={"robots"}),   # the crawl stopped at robots: only the robots check itself ran - sitemap, headers, cookies and the exposed-file probes never did (Pally v0.2.22)
                 "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
                 "score_note": SCORE_NOTE}
     extra_ext = tuple("." + e.lower().lstrip(".") for e in include_ext)
@@ -702,7 +707,8 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
             "pass_threshold": need, "passed": (None if rate_limited else score >= need and len(pages) > 0), "pages": len(pages), "score": score,
             "status": "incomplete" if rate_limited else "complete", "findings": findings,
             "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
-            "compliance": compliance(findings, len(pages), src.kind == "url"),
+            "compliance": compliance(findings, len(pages), src.kind == "url",   # a folder audit runs no HTTP probes: exposed-file/header/cookie checks never happen there (Pally v0.2.22)
+                                     None if src.kind == "url" else {"robots", "sitemap", "privacy-link"}),
             "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
             "score_note": SCORE_NOTE}
 
