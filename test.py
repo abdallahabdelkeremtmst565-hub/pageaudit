@@ -615,9 +615,10 @@ class CyberV0210(unittest.TestCase):
     are redacted in query AND fragment across JSON, HTML and CSV."""
 
     def test_sensitive_key_shapes(self):
-        for k in ["user[password]", "x[state]", "x[nonce]", "password[0]", "x_state", "x-nonce", "x_nonce", "a[token][b]", "deep[auth][1]"]:
+        for k in ["user[password]", "x[state]", "x[nonce]", "password[0]", "x_state", "x-nonce", "x_nonce", "a[token][b]", "deep[auth][1]",
+                  "x.state", "user:password", "api.secret", "form:password", "[token]", "[state]"]:
             self.assertTrue(pa._sensitive(k), k)
-        for k in ["q", "mode", "redirect_uri", "a[b][c]", "page", "sort_by"]:
+        for k in ["q", "mode", "redirect_uri", "a[b][c]", "page", "sort_by", "utm.source", "file.name", "utm_source"]:
             self.assertFalse(pa._sensitive(k), k)
 
     def test_redact_query_nested_and_compound(self):
@@ -627,6 +628,8 @@ class CyberV0210(unittest.TestCase):
         self.assertIn("=***", r)
         r2 = pa.redact_query("http://e.test/x?a[b][c]=keep&x-nonce=zz")   # non-sensitive brackets survive untouched
         self.assertIn("a%5Bb%5D%5Bc%5D=keep", r2); self.assertIn("x-nonce=***", r2)
+        r3 = pa.redact_query("http://e.test/y?x.state=s1&user:password=p2&[token]=t3&utm.source=keep")
+        self.assertNotIn("s1", r3); self.assertNotIn("p2", r3); self.assertNotIn("t3", r3); self.assertIn("utm.source=keep", r3)
 
     def test_nested_keys_redacted_in_json_html_csv(self):
         class H(Quiet):
