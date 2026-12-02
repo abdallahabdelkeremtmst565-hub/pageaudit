@@ -90,14 +90,15 @@ class Served(unittest.TestCase):
         self.assertEqual(r["pages"], 3)  # index + about; /private/ is disallowed, other.test is not fetched
         self.assertNotIn("Secret", json.dumps(r))
     def test_unreachable_host(self):
-        r = pa.audit("http://127.0.0.1:1/", delay=0, allow_private=True); self.assertIn("broken-link", codes(r))
+        r = pa.audit("http://127.0.0.1:1/", delay=0, allow_private=True)   # robots.txt unreachable too: fail closed
+        self.assertIn("robots", codes(r)); self.assertTrue(any("fail closed" in f["message"] for f in r["findings"]))
 
 class Csv(unittest.TestCase):
     def test_csv_export_and_formula_guard(self):
         import csv
         d = tempfile.mkdtemp(); good_site(d); w(d, "index.html", GOOD % ("Home", "", '<a href="=cmd.html">x</a>'))
         out = os.path.join(d, "f.csv"); pa.main([d, "--delay", "0", "--csv", out])
-        rows = list(csv.reader(open(out, encoding="utf-8")))
+        rows = list(csv.reader(open(out, encoding="utf-8-sig")))   # utf-8-sig: the file starts with a BOM for Excel
         self.assertEqual(rows[0][:5], ["severity", "code", "message", "page", "fix"]); self.assertTrue(len(rows) > 1)
         for r in rows[1:]:
             for c in r: self.assertFalse(c[:1] in "=+@")
@@ -362,5 +363,112 @@ class Pally66a6882(unittest.TestCase):
         self.assertIn("own weighted signal", r["score_note"])
         self.assertIn("heuristic", pa.to_html(r))
 
+
+try: import openpyxl
+except ImportError: openpyxl = None
+
+class PallyV024(unittest.TestCase):
+    """Robots: fail closed on network error, every 2xx carries rules. Crawl scope: skipped non-HTML
+    links and collapsed query variants are findings and configurable. CSV: every formula marker,
+    BOM handling, Unicode whitespace, and a real spreadsheet-library import."""
+
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d/" % s.server_address[1]
+
+    def test_robots_network_error_fails_closed(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.connection.close(); return   # no HTTP answer at all
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1></body></html>')
+        s, url = self._serve(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["pages"], 0)   # fail closed: without the rules, nothing is fetched
+            rob = r["findings"]
+            self.assertTrue(any(f["code"] == "robots" and f["severity"] == "high" and "network error" in f["message"] and "fail closed" in f["message"] for f in rob), [f["message"] for f in rob])
+            self.assertFalse(any(f["code"] == "broken-link" and "Start page" in f["message"] for f in rob))   # not mislabeled as unreachable
+        finally: s.shutdown()
+
+    def test_robots_2xx_variants(self):
+        for status, body, expect_private in ((200, b"User-agent: *\nDisallow: /private/\n", False), (201, b"User-agent: *\nDisallow: /private/\n", False), (206, b"User-agent: *\nDisallow: /private/\n", False), (204, b"", True), (299, b"", True)):   # every 2xx carries the rules; 204/299 with no rules = no restrictions
+            hits = []
+            class H(Quiet):
+                def do_GET(self):
+                    hits.append(self.path)
+                    if self.path == "/robots.txt":
+                        self.send_response(status); self.end_headers()
+                        if body: self.wfile.write(body)
+                        return
+                    self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                    self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1><a href="/private/x.html">p</a></body></html>')
+            s, url = self._serve(H)
+            try:
+                pa.audit(url, delay=0, allow_private=True)
+                self.assertEqual("/private/x.html" in hits, expect_private, (status, hits))   # 2xx rules parsed; 204/299 (no rules) = no restrictions
+            finally: s.shutdown()
+
+    def test_robots_429_disallows_everything(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(429); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1></body></html>')
+        s, url = self._serve(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["pages"], 0)   # RFC 9309: 429 = server unavailable = full disallow
+        finally: s.shutdown()
+
+    def test_crawl_scope_findings_and_flags(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        w(d, "index.html", GOOD % ("Home", "", '<a href="app.php">p</a><a href="doc.pdf">d</a><a href="/?a=1">q1</a><a href="/?a=2">q2</a>'))
+        w(d, "app.php", GOOD % ("PHP", "", "")); w(d, "doc.pdf", "%PDF-1.4 fake")
+        r = pa.audit(d, delay=0)
+        scope = [f for f in r["findings"] if f["code"] == "crawl-scope"]
+        self.assertTrue(any(".php" in f["message"] and ".pdf" in f["message"] and "--include-ext" in f["message"] for f in scope), [f["message"] for f in scope])
+        self.assertTrue(any("query" in f["message"].lower() and "--crawl-queries" in f["message"] for f in scope), [f["message"] for f in scope])
+        self.assertTrue(all(f["kind"] == "heuristic" for f in scope))   # never labeled as a standards failure
+        r2 = pa.audit(d, delay=0, include_ext=["php"])
+        self.assertEqual(r2["pages"], r["pages"] + 1)   # app.php now crawled
+        self.assertFalse(any(".php" in f["message"] for f in r2["findings"] if f["code"] == "crawl-scope"))
+        r3 = pa.audit(d, delay=0, crawl_queries=True)
+        self.assertEqual(r3["pages"], r["pages"] + 2)   # /?a=1 and /?a=2 audited as their own pages
+        self.assertFalse(any("query" in f["message"].lower() for f in r3["findings"] if f["code"] == "crawl-scope"))
+
+    def test_csv_every_formula_marker_and_unicode_whitespace(self):
+        for m in ("=", "+", "-", "@", "\t", "\r", "\n"):
+            self.assertEqual(pa.safe(m + "1+1"), "'" + m + "1+1", repr(m))
+            self.assertEqual(pa.safe("x" + m), "x" + m, repr(m))   # only a LEADING marker is dangerous
+        self.assertEqual(pa.safe("\xa0=HYPERLINK(1)"), "'\xa0=HYPERLINK(1)")   # NBSP-led: some spreadsheets trim before parsing
+        self.assertEqual(pa.safe("\u2003plain"), "'\u2003plain")
+        self.assertEqual(pa.safe("\ufeff=1+1"), "'\ufeff=1+1")   # a leading BOM is invisible but does not stop the formula
+        self.assertEqual(pa.safe("plain"), "plain")
+
+    def test_csv_bom_and_cells_still_escaped(self):
+        import csv
+        d = tempfile.mkdtemp(); good_site(d)
+        out = os.path.join(d, "f.csv"); pa.main([d, "--delay", "0", "--csv", out])
+        raw = open(out, "rb").read()
+        self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))   # BOM so Excel reads the UTF-8
+        rows = list(csv.reader(open(out, encoding="utf-8-sig")))   # utf-8-sig: the BOM is not part of the first cell
+        self.assertEqual(rows[0][:2], ["severity", "code"])
+        for r in rows[1:]:
+            for c in r: self.assertFalse(c[:1] in ("=", "+", "-", "@", "\t", "\r"), r)
+
+    @unittest.skipUnless(openpyxl, "openpyxl not installed")
+    def test_csv_real_spreadsheet_import_sees_text_only(self):
+        import csv
+        d = tempfile.mkdtemp(); good_site(d)
+        out = os.path.join(d, "f.csv"); pa.main([d, "--delay", "0", "--csv", out])
+        rows = list(csv.reader(open(out, encoding="utf-8-sig")))
+        wb = openpyxl.Workbook(); ws = wb.active   # openpyxl treats a string starting with = as a FORMULA
+        for row in rows: ws.append(row)            # so this import is the real dangerous path
+        for row in ws.iter_rows():
+            for c in row: self.assertNotEqual(c.data_type, "f", c.value)   # no report cell became a formula
+        probe = openpyxl.Workbook().active; probe.append(["=1+1"])
+        self.assertEqual(probe["A1"].data_type, "f")   # proves the import path would flag an unguarded cell
 
 if __name__ == "__main__": unittest.main()
