@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.8"
+__version__ = "0.2.10"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -179,7 +179,7 @@ class Source:
         self.allow_private = allow_private; self.cache = {}; self.cached = 0; self.hdr = {}
         if target.startswith(("http://", "https://")):
             self.kind = "url"; self.root = target
-            u = up.urlsplit(target); self.origin = (u.scheme, u.netloc)
+            u = up.urlsplit(target); self.origin = (u.scheme, norm_netloc(u.scheme, u.netloc))
             self.start = up.urlunsplit((u.scheme, u.netloc, u.path or "/", u.query, ""))
             self.ip = self.resolve_once(u.hostname, u.port or (443 if u.scheme == "https" else 80))
             self.robots = rp.RobotFileParser(); self.robots_status = None
@@ -239,7 +239,7 @@ class Source:
         except Exception:
             return 0, b"", ""
     def same_origin(self, url):
-        u = up.urlsplit(url); return (u.scheme, u.netloc) == self.origin
+        u = up.urlsplit(url); return (u.scheme, norm_netloc(u.scheme, u.netloc)) == self.origin
     def fetch(self, p):
         if p in self.cache: return self.cache[p]
         if self.kind == "url":
@@ -269,12 +269,18 @@ def norm(u, keep_query=False):
     p = up.urlsplit(u); return up.urlunsplit((p.scheme, p.netloc, p.path or "/", p.query if keep_query else "", ""))
 
 SENSITIVE_PARAMS = {"token", "key", "api_key", "apikey", "api-key", "secret", "client_secret", "password", "passwd", "pwd",
-                    "auth", "authenticity_token", "session", "sessionid", "sid", "code", "access_token", "refresh_token",
-                    "id_token", "signature", "sig", "jwt", "credential", "private_key"}
+                    "auth", "authenticity_token", "session", "sessionid", "sid", "code", "state", "nonce", "access_token",
+                    "refresh_token", "id_token", "signature", "sig", "jwt", "credential", "private_key", "assertion", "otp", "pin"}
 def _sensitive(k):
+    """Sensitivity rules applied to the full decoded key, the base name before any "[", every bracket segment
+    (user[password], a[b][c]) and every underscore/dash compound segment (x_state, x-nonce)."""
     k = k.lower()
-    return (k in SENSITIVE_PARAMS or k.startswith(("sig", "signature"))
-            or k.endswith(("token", "key")))   # plain suffix: csrfmiddlewaretoken/requesttoken carry no separator; over-redacting is the safe direction
+    def hit(s):
+        return (s in SENSITIVE_PARAMS or s.startswith(("sig", "signature"))
+                or s.endswith(("token", "key")))   # plain suffix: csrfmiddlewaretoken/requesttoken carry no separator; over-redacting is the safe direction
+    if hit(k): return True
+    parts = [s for s in re.split(r"[\[\]_\-]+", k) if s]
+    return len(parts) > 1 and any(hit(s) for s in parts)
 def _redact_pairs(text):
     """Redact sensitive values in a query or fragment string. Splits on & AND ; (both are separators in the wild;
     parse_qsl alone misses ;). Byte-identical when nothing is redacted; on a rebuild every name/value is re-quoted
@@ -290,15 +296,38 @@ def _redact_pairs(text):
         elif eq: out.append(up.quote(k, safe="") + "=" + up.quote(v, safe=""))
         else: out.append(up.quote(k, safe=""))
     return "&".join(out)
+def _bare_netloc(p):
+    """scheme://host[:port] with any userinfo removed; tolerant of malformed ports."""
+    try: host = p.hostname or ""
+    except ValueError: host = p.netloc.split("@")[-1].split(":")[0]
+    try:
+        if p.port: host += ":%d" % p.port
+    except ValueError: pass
+    return host
+def norm_netloc(scheme, netloc):
+    """Lowercase IDNA host, userinfo removed, default ports dropped: HTTP://EXAMPLE.com:80 and http://example.com are one origin."""
+    try:
+        sp = up.urlsplit("//" + netloc)
+        host = (sp.hostname or "").lower()
+        try: host = host.encode("idna").decode("ascii")
+        except (UnicodeError, ValueError): pass
+        port = sp.port
+    except ValueError: return netloc.split("@")[-1].lower()
+    if port and not (scheme == "http" and port == 80) and not (scheme == "https" and port == 443):
+        host += ":%d" % port
+    return host
+
 def redact_query(u):
-    """Sensitive query AND fragment values (token=, *_key, api-key, #access_token=, ...) become ***: a report gets shared,
-    so it must not carry credentials the crawl happened to see. URLs with nothing sensitive pass through byte-identical."""
+    """Sensitive query AND fragment values (token=, state=, nonce=, *_key, api-key, #access_token=, ...) become *** and any
+    userinfo (user:pass@) is stripped: a report gets shared, so it must not carry credentials the crawl happened to see.
+    URLs with nothing sensitive and no userinfo pass through byte-identical."""
     try:
         p = up.urlsplit(u)
+        creds = "@" in p.netloc
         q = _redact_pairs(p.query) if p.query else p.query
         frag = _redact_pairs(p.fragment) if p.fragment else p.fragment
-        if q == p.query and frag == p.fragment: return u
-        return up.urlunsplit((p.scheme, p.netloc, p.path, q, frag))
+        if not creds and q == p.query and frag == p.fragment: return u
+        return up.urlunsplit((p.scheme, _bare_netloc(p) if creds else p.netloc, p.path, q, frag))
     except Exception: return u
 def redact_target(t):
     """The target as reports may show it: no userinfo (public_target), no fragment at all, sensitive query values ***."""
@@ -307,8 +336,8 @@ def redact_target(t):
         return up.urlunsplit((p.scheme, p.netloc, p.path, _redact_pairs(p.query) if p.query else "", ""))
     except Exception: return public_target(t)
 def redact_text(t):
-    """Redact sensitive query/fragment values inside every URL or path token of a free-text finding message."""
-    return " ".join(redact_query(tok) if ("?" in tok or "#" in tok) else tok for tok in t.split(" "))
+    """Redact sensitive query/fragment values and strip userinfo inside every URL or path token of a free-text finding message."""
+    return " ".join(redact_query(tok) if ("?" in tok or "#" in tok or "@" in tok) else tok for tok in t.split(" "))
 def redact_findings(findings):
     for f in findings:
         f["message"] = redact_text(f["message"])
@@ -475,7 +504,7 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
             if n.startswith("//"): n = "https:" + n
             u = up.urlsplit(n)
             if u.scheme in ("http", "https") and u.netloc:
-                if not (src.kind == "url" and (u.scheme, u.netloc) == src.origin): third.add(u.netloc.lower())
+                if not (src.kind == "url" and (u.scheme, norm_netloc(u.scheme, u.netloc)) == src.origin): third.add(norm_netloc(u.scheme, u.netloc))   # normalized: no userinfo, no case/port noise, ever
                 if https and u.scheme == "http": findings.append(F("high", "mixed-content", "Insecure http:// resource on an https page: " + n[:80], lab, "Use https"))
         trk = sorted(h for h in third if any(t in h for t in TRACKERS)); raw = sorted(h for h in third if h not in trk)
         if trk: findings.append(F("high", "trackers", "Known tracker(s): " + ", ".join(trk), lab, "Remove, or use a cookieless analytics tool"))
@@ -485,7 +514,7 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
             if not ref: continue
             n = src.resolve(url, ref)
             if n and n.startswith("//"): n = "https:" + n
-            host = up.urlsplit(n).netloc.lower() if n else ""
+            host = norm_netloc(up.urlsplit(n).scheme, up.urlsplit(n).netloc) if n else ""
             if n and n.startswith(("http://", "https://")) and not (src.kind == "url" and src.same_origin(n)) and not s.get("integrity") \
                     and not any(t in host for t in TRACKERS + NO_SRI_HOSTS):
                 findings.append(F("low", "sri-missing", "Third-party asset without integrity attribute: " + n[:70], lab, "SRI suits version-pinned CDN files only; pin the version and add integrity + crossorigin"))
@@ -509,13 +538,16 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
                 broken_seen.add(n); findings.append(F("medium", "broken-link", "Redirect loop or too many redirects: %s" % h[:70], lab, "Fix the redirect"))
             elif s2 == -3:
                 broken_seen.add(n); findings.append(F("low", "broken-link", "Redirect to another host, not followed: %s" % h[:70], lab, "Check the redirect target"))
+            elif s2 == 429:
+                broken_seen.add(n); findings.append(F("low", "unverified-page", "Link could not be verified: the server rate-limited the check (429 Too Many Requests): %s" % h[:70], lab, "Not necessarily broken: retry the audit later or check the rate limiting"))
             elif s2 in (404, 0) or s2 >= 400:
                 broken_seen.add(n); findings.append(F("high", "broken-link", "Broken link %s (status %s)" % (h[:80], s2), lab, "Fix or remove the link"))
         for i in p.imgs:
             s = i.get("src", ""); n = src.resolve(url, s) if s else None
             if n and not n.startswith("//") and ((src.kind == "dir" and not n.startswith("http")) or (src.kind == "url" and src.same_origin(n))):
                 s2, b2, _ = src.fetch(n)
-                if s2 in (404, 0) or s2 >= 400: findings.append(F("high", "broken-image", "Image not found: %s" % s[:80], lab, "Fix the path"))
+                if s2 == 429: findings.append(F("low", "unverified-page", "Image could not be verified: the server rate-limited the check (429 Too Many Requests): %s" % s[:70], lab, "Not necessarily missing: retry the audit later or check the rate limiting"))
+                elif s2 in (404, 0) or s2 >= 400: findings.append(F("high", "broken-image", "Image not found: %s" % s[:80], lab, "Fix the path"))
                 elif len(b2) > 300_000: findings.append(F("medium", "image-weight", "Image %s is %d KB" % (s[:60], len(b2) // 1024), lab, "Compress or resize"))
     for t, labs in titles.items():
         if len(labs) > 1: findings.append(F("medium", "title-duplicate", "Same title on %d pages: %s" % (len(labs), t[:50]), ", ".join(labs[:3]), "Give each page its own title"))
