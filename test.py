@@ -1026,4 +1026,23 @@ class V0216(unittest.TestCase):
                 self.assertIn("x.example", blob, path)   # the redacted host is still named
         finally: s.shutdown()
 
+class V0219(unittest.TestCase):
+    """Cyber v0.2.19: IP literals canonicalize to one origin key across every browser-accepted spelling."""
+    def test_ipv6_compressed_and_mapped(self):
+        self.assertEqual(pa.norm_origin("http", "[2001:0DB8:0:0:0:0:0:1]"), ("2001:db8::1", None))   # zero-fill + case folded
+        self.assertEqual(pa.norm_origin("http", "[::ffff:192.0.2.1]"), ("192.0.2.1", None))   # ipv4-mapped unwrapped
+        self.assertEqual(pa.norm_origin("http", "[::ffff:c000:201]"), ("192.0.2.1", None))   # same address, hex spelling
+        src = object.__new__(pa.Source); src.origin = ("http",) + pa.norm_origin("http", "192.0.2.1")
+        self.assertTrue(src.same_origin("http://[::ffff:192.0.2.1]/x"))
+    def test_inet_aton_forms(self):
+        for form in ("2130706433", "0x7f000001", "0X7F000001", "127.1", "127.0.1"):
+            self.assertEqual(pa.norm_origin("http", form), ("127.0.0.1", None), form)
+        src = object.__new__(pa.Source); src.origin = ("http",) + pa.norm_origin("http", "127.0.0.1")
+        self.assertTrue(src.same_origin("http://2130706433/x"))   # single-int
+        self.assertTrue(src.same_origin("http://0x7f000001/x"))   # hex
+        self.assertFalse(src.same_origin("http://127.2/x"))       # 127.0.0.2: a different host
+    def test_non_ip_and_octal_left_alone(self):
+        self.assertEqual(pa.norm_origin("http", "example.com"), ("example.com", None))
+        self.assertEqual(pa.norm_origin("http", "010.1.2.3"), ("010.1.2.3", None))   # WHATWG: a DNS name, not 8.1.2.3
+        self.assertEqual(pa.norm_origin("http", "999.1.1.1"), ("999.1.1.1", None))   # out of range: a DNS name
 if __name__ == "__main__": unittest.main()
