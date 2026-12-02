@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -36,6 +36,7 @@ RULES = {
  # heuristics: this tool's own rules of thumb, NOT standards failures. A missing/duplicated H1 is not
  # a WCAG 1.3.1 violation, and no standard fixes title/description lengths; keep them out of the WCAG/Lighthouse claims.
  "h1": ("PageAudit heuristic", "one main heading per page", ""),
+ "crawl-scope": ("PageAudit heuristic", "what the crawl left out (non-HTML links, query variants)", ""),
  "title-length": ("PageAudit heuristic", "title length 10-70 characters", ""),
  "meta-description-length": ("PageAudit heuristic", "meta description length 50-160 characters", ""),
  "meta-description": ("Lighthouse SEO", "meta-description", LH + "meta-description/"),
@@ -182,18 +183,19 @@ class Source:
             self.start = up.urlunsplit((u.scheme, u.netloc, u.path or "/", u.query, ""))
             self.ip = self.resolve_once(u.hostname, u.port or (443 if u.scheme == "https" else 80))
             self.robots = rp.RobotFileParser(); self.robots_status = None
-            # RFC 9309: 2xx = parse the rules; 4xx = no restrictions; 5xx = full disallow.
-            # A network error (status 0) is not a 5xx answer: crawl without restrictions and say so,
-            # so a dead host still reports "start page not reachable" instead of a robots blame.
+            # RFC 9309: every 2xx carries the rules (not only 200); 4xx = no restrictions; 5xx = full disallow.
+            # A network error (status 0) is no answer at all: FAIL CLOSED (block the crawl) - without
+            # the rules, fetching could hit pages the owner excluded. The findings say which case ran.
             try:
                 st, body, _ = self._get(up.urlunsplit((u.scheme, u.netloc, "/robots.txt", "", "")))
                 self.robots_status = st
-                if st == 200: self.robots.parse(body.decode("utf-8", "replace").splitlines())
-                elif 500 <= st < 600: self.robots.parse(["User-agent: *", "Disallow: /"])
-                else: self.robots.parse([])
+                if 200 <= st < 300: self.robots.parse(body.decode("utf-8", "replace").splitlines())   # every 2xx carries the rules (204/empty body = no rules)
+                elif st == 429 or 500 <= st < 600: self.robots.parse(["User-agent: *", "Disallow: /"])   # RFC 9309: 429 counts as unavailable = full disallow
+                elif st <= 0: self.robots.parse(["User-agent: *", "Disallow: /"])   # fail closed
+                else: self.robots.parse([])   # 404 and other 4xx: no restrictions (RFC 9309)
             except Exception:
                 self.robots_status = 0
-                self.robots.parse([])
+                self.robots.parse(["User-agent: *", "Disallow: /"])   # fail closed
         else:
             self.kind = "dir"; self.root = os.path.realpath(target)
             if not os.path.isdir(self.root): raise SystemExit("not a folder or URL: " + target)
@@ -263,8 +265,8 @@ class Source:
         return up.urljoin(base, href).split("#")[0]
 
 
-def norm(u):
-    p = up.urlsplit(u); return up.urlunsplit((p.scheme, p.netloc, p.path or "/", "", ""))
+def norm(u, keep_query=False):
+    p = up.urlsplit(u); return up.urlunsplit((p.scheme, p.netloc, p.path or "/", p.query if keep_query else "", ""))
 
 
 def public_target(t):
@@ -333,12 +335,14 @@ def compliance(findings, pages, is_url):
     return out
 
 
-def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, deadline=FETCH_DEADLINE, total_deadline=300, max_link_checks=60):
+def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, deadline=FETCH_DEADLINE, total_deadline=300, max_link_checks=60, crawl_queries=False, include_ext=()):
     src = Source(target, delay, allow_private, deadline=deadline)
     W = STRICT if strict else NORMAL
     findings, pages = [], {}
     if src.kind == "url" and not src.robots.can_fetch(UA, src.start):
-        why = "robots.txt was unavailable (status %s), which RFC 9309 reads as a full disallow" % src.robots_status if src.robots_status not in (200, None) else "robots.txt disallows this agent"
+        if (src.robots_status or 0) <= 0: why = "robots.txt could not be fetched (network error or timeout), so the crawl stopped: without the rules, fetching could hit pages the owner excluded (fail closed)"
+        elif 500 <= src.robots_status < 600: why = "robots.txt was unavailable (status %s), which RFC 9309 reads as a full disallow" % src.robots_status
+        else: why = "robots.txt disallows this agent"
         findings.append(F("high", "robots", "Nothing crawled: " + why, "/", "Fix /robots.txt or allow the audit agent"))
         findings.sort(key=lambda f: f["severity"])
         return {"tool": "PageAudit " + __version__, "target": public_target(target), "mode": "strict" if strict else "normal",
@@ -347,26 +351,44 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
                 "compliance": compliance(findings, 0, True),
                 "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
                 "score_note": SCORE_NOTE}
-    queue, seen = [src.start], {norm(src.start)}
+    extra_ext = tuple("." + e.lower().lstrip(".") for e in include_ext)
+    queue, seen = [src.start], {norm(src.start, crawl_queries)}
+    if up.urlsplit(src.start).path.endswith("/index.html"):
+        seen.add(norm(src.start[:-len("index.html")], crawl_queries))   # "/" and "/index.html" are the same page: never audit it twice
+    skipped_ext, skipped_ct, collapsed = {}, 0, set()   # nothing the crawl leaves out is silent (distinct paths)
     t_end = time.monotonic() + total_deadline; checked = 0
     while queue and len(pages) < max_pages and time.monotonic() < t_end:
         url = queue.pop(0); st, body, ct = src.fetch(url)
         label = url if src.kind == "dir" else (up.urlsplit(url).path or "/")
         if st != 200:
-            if url == src.start: findings.append(F("high", "broken-link", "Start page not reachable (status %s)" % st, label, "Check the address or folder has index.html"))
+            if url == src.start and st != -2: findings.append(F("high", "broken-link", "Start page not reachable (status %s)" % st, label, "Check the address or folder has index.html"))   # -2 (robots-blocked) gets its own finding above
             continue
-        if src.kind == "url" and "html" not in ct.lower(): continue
+        if src.kind == "url" and "html" not in ct.lower(): skipped_ct += 1; continue
         p = parse(body.decode("utf-8", "replace")); pages[url] = {"label": label, "bytes": len(body), "p": p}
         for h in p.links:
             n = src.resolve(url, h)
             if not n: continue
-            n = norm(n)
-            if n in seen: continue
+            had_query = bool(up.urlsplit(n).query)
+            raw = n
+            n = norm(n, crawl_queries)
+            if n in seen:
+                if had_query and not crawl_queries: collapsed.add(raw)
+                continue
             if src.kind == "url" and not src.same_origin(n): continue
             if src.kind == "dir" and n.startswith(("http://", "https://", "//")): continue
             last = n.split("?")[0].rsplit("/", 1)[-1]
-            if "." in last and not last.lower().endswith((".html", ".htm")): continue
+            if "." in last and not last.lower().endswith((".html", ".htm") + extra_ext):
+                skipped_ext.setdefault(last.rsplit(".", 1)[-1].lower(), set()).add(n); continue
+            if had_query and not crawl_queries: collapsed.add(raw)   # folded into the bare path
             seen.add(n); queue.append(n)
+    if skipped_ext or skipped_ct:
+        kinds = ", ".join(".%s x%d" % (e, len(skipped_ext[e])) for e in sorted(skipped_ext))
+        n_skipped = sum(len(v) for v in skipped_ext.values())
+        msg = "Skipped %d link(s) to non-HTML resources (%s): PageAudit audits HTML pages. Pass --include-ext to audit dynamic pages (e.g. --include-ext php)." % (n_skipped, kinds) if skipped_ext else ""
+        if skipped_ct: msg = (msg + " " if msg else "") + "%d fetched page(s) answered with a non-HTML content type and were not audited." % skipped_ct
+        findings.append(F("low", "crawl-scope", msg, None, "Audit these by hand or widen the crawl"))
+    if collapsed:
+        findings.append(F("low", "crawl-scope", "%d link(s) differed only by query string (?sort=, ?page=...); each path was audited once. Pass --crawl-queries to audit every variant." % len(collapsed), None, "Check the query variants render the same content"))
     titles, broken_seen, https = {}, set(), src.kind == "url" and src.origin[0] == "https"
     for url, d in pages.items():
         p, lab = d["p"], d["label"]
@@ -465,9 +487,11 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     else:
         s = src.fetch("/sitemap.xml")[0]; r = src.fetch("/robots.txt")[0]
     if s != 200: findings.append(F("medium", "sitemap", "No sitemap.xml", None, "Publish /sitemap.xml"))
+    if src.kind == "url": r = src.robots_status   # the crawl's own fetch may be robots-blocked; use the real status
     if r == 404: findings.append(F("low", "robots", "No robots.txt (404): the site places no crawl restrictions", None, "Publish /robots.txt"))
-    elif 500 <= r < 600: findings.append(F("medium", "robots", "robots.txt unavailable (status %s): treated as disallow-all for this crawl (RFC 9309)" % r, None, "Check the server error on /robots.txt"))
-    elif r != 200: findings.append(F("low", "robots", "robots.txt could not be fetched (status %s): crawled without restrictions" % r, None, "Check /robots.txt answers with 200 or 404"))
+    elif 500 <= (r or 0) < 600: findings.append(F("medium", "robots", "robots.txt unavailable (status %s): treated as disallow-all for this crawl (RFC 9309)" % r, None, "Check the server error on /robots.txt"))
+    elif (r or 0) <= 0: findings.append(F("medium", "robots", "robots.txt could not be fetched (network error or timeout): treated as disallow-all for this crawl (fail closed)", None, "Check /robots.txt answers with a 2xx or 404"))
+    elif not (200 <= r < 300): findings.append(F("low", "robots", "robots.txt answered with status %s: crawled without restrictions" % r, None, "Check /robots.txt answers with a 2xx or 404"))
     per, penalty = {}, 0                      # each check counts at most 3 times
     for f in findings:
         n = per.get(f["code"], 0)
@@ -506,7 +530,7 @@ td,th{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-ali
 
 
 def safe(v):
-    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r", "\n", " ") else v   # spreadsheet formula/whitespace prefixes: force text
+    return "'" + v if v[:1] in ("=", "+", "-", "@", "\t", "\r", "\n", "\ufeff") or (v[:1] and v[0].isspace()) else v   # formula markers, a leading BOM, and any leading whitespace (incl. Unicode: some spreadsheets trim it) force text
 
 
 def main(argv=None):
@@ -518,16 +542,19 @@ def main(argv=None):
     ap.add_argument("--strict", action="store_true", help="heavier weights, pass at 90 instead of 80")
     ap.add_argument("--fail-under", type=int, help="exit 1 if score is below this (default: the mode's pass mark)")
     ap.add_argument("--allow-private", action="store_true", help="allow localhost/LAN URLs (your own preview)")
+    ap.add_argument("--crawl-queries", action="store_true", help="audit every query-string variant instead of one fetch per path")
+    ap.add_argument("--include-ext", default="", help="also audit dynamic page extensions, comma-separated (e.g. php,asp)")
     ap.add_argument("--version", action="version", version=__version__)
     a = ap.parse_args(argv)
     a.max_pages = max(1, min(a.max_pages, 500)); a.delay = max(0.0, a.delay)
-    r = audit(a.target, a.max_pages, a.delay, a.allow_private, a.strict, total_deadline=a.deadline)
+    r = audit(a.target, a.max_pages, a.delay, a.allow_private, a.strict, total_deadline=a.deadline,
+              crawl_queries=a.crawl_queries, include_ext=[e for e in a.include_ext.split(",") if e])
     if a.html:
         with open(a.html, "w", encoding="utf-8") as f: f.write(to_html(r))
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f: json.dump(r, f, indent=1)
     if a.csv:
-        with open(a.csv, "w", encoding="utf-8", newline="") as f:
+        with open(a.csv, "w", encoding="utf-8-sig", newline="") as f:   # BOM so Excel reads UTF-8; escaping happens per cell below, before any byte is written
             wr = csv.writer(f); wr.writerow(["severity", "code", "message", "page", "fix", "standard", "rule"])
             for x in r["findings"]: wr.writerow([safe(x[k] or "") for k in ("severity", "code", "message", "page", "fix", "standard", "rule")])
     print("%s: score %d/100 (%s, %s mode), %d page(s), %d high / %d medium / %d low" % (r["target"], r["score"], "PASS" if r["passed"] else "FAIL", r["mode"], r["pages"], r["counts"]["high"], r["counts"]["medium"], r["counts"]["low"]))
