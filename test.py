@@ -550,4 +550,105 @@ class V027(unittest.TestCase):
     def test_redact_text_catches_fragments(self):
         self.assertEqual(pa.redact_text("Broken link /p#access_token=abc (404)"), "Broken link /p#access_token=*** (404)")
 
+class PallyV029(unittest.TestCase):
+    """Pally v0.2.8 round: userinfo stripped in every output format, state/nonce redacted, origin normalization, page-level 429 = unverified."""
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d/" % s.server_address[1]
+
+    def test_userinfo_and_state_nonce_redacted_in_json_html_csv(self):
+        import json as J
+        holder = {}
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1>'
+                                  b'<script src="http://user:pass@cdn.invalid/x.js?state=xyz123&nonce=n999&a=1"></script></body></html>')
+        s, url = self._serve(H)
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([url, "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                self.assertNotIn("user:pass", blob, path)   # userinfo stripped in every format
+                self.assertNotIn("xyz123", blob, path); self.assertNotIn("n999", blob, path)   # state + nonce values gone
+            self.assertIn("state=***", open(j, encoding="utf-8").read())
+            self.assertIn("nonce=***", open(h, encoding="utf-8").read())
+            self.assertIn("cdn.invalid", open(c, encoding="utf-8-sig").read())   # the host itself is fine to show
+        finally: s.shutdown()
+
+    def test_norm_netloc(self):
+        self.assertEqual(pa.norm_netloc("http", "EXAMPLE.com:80"), "example.com")       # case + default port
+        self.assertEqual(pa.norm_netloc("https", "Example.COM:443"), "example.com")
+        self.assertEqual(pa.norm_netloc("https", "example.com:8443"), "example.com:8443")   # non-default kept
+        self.assertEqual(pa.norm_netloc("http", "user:pass@example.com"), "example.com")    # userinfo out
+        self.assertEqual(pa.norm_netloc("https", "b\u00fccher.de"), "xn--bcher-kva.de")    # IDNA
+        src = object.__new__(pa.Source); src.origin = ("http", "example.com")   # no network
+        self.assertTrue(src.same_origin("HTTP://Example.COM:80/x"))
+        self.assertFalse(src.same_origin("http://example.com:8080/x"))
+        self.assertFalse(src.same_origin("https://example.com/x"))
+
+    def test_page_level_429_is_unverified_not_broken(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                if self.path.startswith("/slow") or self.path.startswith("/img"):
+                    self.send_response(429); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1><a href="/slow">s</a><img src="/img.png"></body></html>')
+        s, url = self._serve(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            msgs = [(f["code"], f["severity"], f["message"]) for f in r["findings"]]
+            unv = [m for m in msgs if m[0] == "unverified-page"]
+            self.assertTrue(any("429" in m[2] and "/slow" in m[2] for m in unv), msgs)   # link marked unverified
+            self.assertTrue(any("429" in m[2] and "/img.png" in m[2] for m in unv), msgs)  # image marked unverified
+            self.assertFalse([m for m in msgs if m[0] in ("broken-link", "broken-image")], msgs)   # never "broken"
+            self.assertTrue(all(m[1] == "low" for m in unv), unv)
+        finally: s.shutdown()
+
+class CyberV0210(unittest.TestCase):
+    """Cyber v0.2.9 round: bracket-nested and compound sensitive keys (user[password], x[state], x_state, x-nonce)
+    are redacted in query AND fragment across JSON, HTML and CSV."""
+
+    def test_sensitive_key_shapes(self):
+        for k in ["user[password]", "x[state]", "x[nonce]", "password[0]", "x_state", "x-nonce", "x_nonce", "a[token][b]", "deep[auth][1]"]:
+            self.assertTrue(pa._sensitive(k), k)
+        for k in ["q", "mode", "redirect_uri", "a[b][c]", "page", "sort_by"]:
+            self.assertFalse(pa._sensitive(k), k)
+
+    def test_redact_query_nested_and_compound(self):
+        r = pa.redact_query("http://e.test/cb?user[password]=secret&x_state=abc&q=1#frag[nonce]=n1&ok=2")
+        self.assertNotIn("secret", r); self.assertNotIn("abc", r); self.assertNotIn("n1", r)
+        self.assertIn("q=1", r); self.assertIn("ok=2", r)
+        self.assertIn("=***", r)
+        r2 = pa.redact_query("http://e.test/x?a[b][c]=keep&x-nonce=zz")   # non-sensitive brackets survive untouched
+        self.assertIn("a%5Bb%5D%5Bc%5D=keep", r2); self.assertIn("x-nonce=***", r2)
+
+    def test_nested_keys_redacted_in_json_html_csv(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1>'
+                                  b'<a href="/next?user[password]=secret1&keep=1">n</a>'
+                                  b'<script src="http://cdn.invalid/x.js?user[password]=secret2&keep=1#x[state]=frag2"></script></body></html>')
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/" % s.server_address[1]
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([url, "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                self.assertNotIn("secret1", blob, path)   # bracket-nested link query value gone
+                self.assertNotIn("secret2", blob, path)   # bracket-nested script query value gone
+                self.assertNotIn("frag2", blob, path)     # bracket-nested fragment value gone
+            self.assertIn("user%5Bpassword%5D=***", open(j, encoding="utf-8").read())   # redacted key visible, value never
+        finally: s.shutdown()
+
 if __name__ == "__main__": unittest.main()
