@@ -419,7 +419,8 @@ class PallyV024(unittest.TestCase):
         s, url = self._serve(H)
         try:
             r = pa.audit(url, delay=0, allow_private=True)
-            self.assertEqual(r["pages"], 0)   # RFC 9309: 429 = server unavailable = full disallow
+            self.assertEqual(r["pages"], 0)   # 429 = full disallow is our conservative choice (RFC 9309 reads 4xx as unavailable = crawl allowed; only 5xx forces disallow)
+            self.assertTrue(any(f["code"] == "robots" and "429" in f["message"] and "unavailable" in f["message"] and "conservatively" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])   # worded as unavailable AND named as our choice, never an RFC claim, never "disallows this agent"
         finally: s.shutdown()
 
     def test_crawl_scope_findings_and_flags(self):
@@ -458,8 +459,8 @@ class PallyV024(unittest.TestCase):
         for r in rows[1:]:
             for c in r: self.assertFalse(c[:1] in ("=", "+", "-", "@", "\t", "\r"), r)
 
-    @unittest.skipUnless(openpyxl, "openpyxl not installed")
     def test_csv_real_spreadsheet_import_sees_text_only(self):
+        if openpyxl is None: self.fail("openpyxl is required for this test (pip install openpyxl) - it is in ci.yml, never skipped")
         import csv
         d = tempfile.mkdtemp(); good_site(d)
         out = os.path.join(d, "f.csv"); pa.main([d, "--delay", "0", "--csv", out])
@@ -470,5 +471,83 @@ class PallyV024(unittest.TestCase):
             for c in row: self.assertNotEqual(c.data_type, "f", c.value)   # no report cell became a formula
         probe = openpyxl.Workbook().active; probe.append(["=1+1"])
         self.assertEqual(probe["A1"].data_type, "f")   # proves the import path would flag an unguarded cell
+
+class PallyV026(unittest.TestCase):
+    """Pally v0.2.4 round: explicit 403 regression, mandatory spreadsheet import, query-param redaction."""
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d/" % s.server_address[1]
+
+    def test_robots_403_crawls_without_restrictions(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(403); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1></body></html>')
+        s, url = self._serve(H)
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["pages"], 1)   # 403 (any 4xx but 429) = no restrictions per RFC 9309
+            self.assertTrue(any(f["code"] == "robots" and "403" in f["message"] and "without restrictions" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])
+        finally: s.shutdown()
+
+    def test_sensitive_query_params_redacted_by_default(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                if self.path.startswith("/gone"): self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1><a href="/gone.html?token=abc123secret&x=1">g</a></body></html>')
+        s, url = self._serve(H)
+        try:
+            r = pa.audit(url + "/?token=secret123&a=1", delay=0, allow_private=True, crawl_queries=True)
+            blob = json.dumps(r)
+            self.assertNotIn("abc123secret", blob); self.assertNotIn("secret123", blob)   # no token value anywhere in the report
+            self.assertIn("token=***", blob); self.assertIn("a=1", r["target"])           # names and benign params stay
+            self.assertTrue(any(f["code"] == "broken-link" and "token=***" in f["message"] and "x=1" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])
+            r2 = pa.audit(url + "/?token=secret123&a=1", delay=0, allow_private=True, crawl_queries=True, full_urls=True)
+            self.assertIn("secret123", json.dumps(r2))   # --full-urls keeps the original
+        finally: s.shutdown()
+
+    def test_redact_query_unit(self):
+        self.assertEqual(pa.redact_query("/p?token=x&a=1"), "/p?token=***&a=1")
+        self.assertEqual(pa.redact_query("https://h/p?session=9&q=2"), "https://h/p?session=***&q=2")
+        self.assertEqual(pa.redact_query("/p?a=1&b=2"), "/p?a=1&b=2")   # nothing sensitive: byte-identical
+        self.assertEqual(pa.redact_query("/p"), "/p")
+
+class V027(unittest.TestCase):
+    """Cyber v0.2.6 redaction bypasses: ; separator, suffix/prefix key rules, fragment, encoded separators."""
+    def test_semicolon_separator(self):
+        self.assertEqual(pa.redact_query("/p?x=1;token=abc"), "/p?x=1&token=***")   # ; is a real separator in the wild
+
+    def test_suffix_and_prefix_key_rules(self):
+        for k in ("authenticity_token", "_token", "api-key", "csrf-token", "oauth_key"):
+            r = pa.redact_query("/p?%s=abc" % k)
+            self.assertNotIn("abc", r, k); self.assertIn("***", r, k)
+        for k in ("sig", "signature", "sigV2"):
+            r = pa.redact_query("/p?%s=abc" % k)
+            self.assertNotIn("abc", r, k)
+        self.assertEqual(pa.redact_query("/p?tokenize=abc"), "/p?tokenize=abc")   # no false positive: does not END in token
+        self.assertIn("***", pa.redact_query("/p?monkey=1"))   # v0.2.8: plain endswith("key") - over-redacting is the safe direction
+
+    def test_bare_suffix_token_and_key(self):
+        for k in ("csrfmiddlewaretoken", "requesttoken", "apikey"):
+            r = pa.redact_query("/p?%s=abc" % k)
+            self.assertNotIn("abc", r, k); self.assertIn("***", r, k)
+
+    def test_fragment_redacted_in_findings_and_dropped_in_target(self):
+        self.assertEqual(pa.redact_query("/p#access_token=abc"), "/p#access_token=***")
+        self.assertEqual(pa.redact_query("/p?q=1#section"), "/p?q=1#section")   # benign fragment stays byte-identical
+        self.assertEqual(pa.redact_target("http://h/p?a=1#access_token=abc"), "http://h/p?a=1")   # target echo drops the fragment entirely
+        self.assertEqual(pa.redact_target("http://h/p?token=abc&a=1#x"), "http://h/p?token=***&a=1")
+
+    def test_encoded_separator_never_leaks(self):
+        r = pa.redact_query("/p?x=a%26b&token=z")
+        self.assertEqual(r, "/p?x=a%26b&token=***")   # the benign value keeps its encoding: %26 must not become a real &
+        self.assertEqual(pa.redact_query("/p?x=a%26b"), "/p?x=a%26b")   # nothing sensitive: untouched
+
+    def test_redact_text_catches_fragments(self):
+        self.assertEqual(pa.redact_text("Broken link /p#access_token=abc (404)"), "Broken link /p#access_token=*** (404)")
 
 if __name__ == "__main__": unittest.main()
