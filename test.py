@@ -131,7 +131,7 @@ class V0218(unittest.TestCase):
                 rc = pa.main([url, "--allow-private", "--delay", "0"])
             self.assertEqual(rc, 2)   # distinct from pass (0) and fail (1): CI must not read rate limiting as a defect
             self.assertIn("INCOMPLETE", buf.getvalue())
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_clean_run_stays_complete(self):
         d = tempfile.mkdtemp()
@@ -186,13 +186,13 @@ class Standards(unittest.TestCase):
             ex = [f for f in r["findings"] if f["code"] == "exposed-file"]
             self.assertEqual(len(ex), 1)                      # .env only; soft-404 html for .git/HEAD ignored
             self.assertTrue(all(f["standard"] and f["source"].startswith("https://") for f in r["findings"] if f["code"].startswith("hdr-")))
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
     def test_secure_site_has_no_header_findings(self):
         h = [("Content-Type", "text/html"), ("Content-Security-Policy", "default-src 'self'"), ("X-Content-Type-Options", "nosniff"),
              ("X-Frame-Options", "DENY"), ("Referrer-Policy", "no-referrer"), ("Permissions-Policy", "camera=()")]
         s, base = serve({"/": (200, h, (GOOD % ("Home", "", "")).encode())})
         try: self.assertFalse([c for c in codes(pa.audit(base + "/", delay=0, allow_private=True)) if c.startswith(("hdr-", "cookie", "cors")) and c != "hdr-server"])
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
     def test_wcag_zoom_and_link_text(self):
         d = tempfile.mkdtemp(); good_site(d)
         w(d, "index.html", GOOD.replace('width=device-width', 'width=device-width, user-scalable=no') % ("Home", "", '<a href="privacy.html">click here</a><a href="privacy.html"></a>'))
@@ -249,7 +249,7 @@ class Hardening(unittest.TestCase):
             r = pa.audit(base + "/", delay=0, allow_private=True)
             msgs = [f["message"] for f in r["findings"] if f["code"] == "broken-link"]
             self.assertTrue(any("Redirect to another host, not followed" in m for m in msgs)); self.assertFalse(any("status 0" in m for m in msgs))
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
     def test_cache_is_capped(self):
         d = tempfile.mkdtemp(); good_site(d); old = pa.CACHE_BUDGET; pa.CACHE_BUDGET = 100
         try:
@@ -260,7 +260,7 @@ class V021(unittest.TestCase):
     def test_query_variants_not_crawled_twice(self):
         s, base = serve({"/": (200, [("Content-Type", "text/html")], (GOOD % ("Home", "", '<a href="/?a=1">x</a><a href="/?a=2">y</a><a href="/">z</a>')).encode())})
         try: self.assertEqual(pa.audit(base + "/?utm=1", delay=0, allow_private=True)["pages"], 1)
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
     def test_ipv6_special_ranges_refused(self):
         for ip in ["64:ff9b::7f00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "fec0::1", "ff02::1", "2002:7f00:1::", "fc00::1", "2001::1"]:
             self.assertFalse(pa.ip_ok(ip, False), ip)
@@ -271,7 +271,7 @@ class V021(unittest.TestCase):
         try:
             m = [f["message"] for f in pa.audit(base + "/", delay=0, allow_private=True)["findings"] if f["code"] == "broken-link"]
             self.assertTrue(any("Redirect loop or too many redirects" in x for x in m), m)
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
     def test_sri_on_analytics_hosts_skipped_and_low(self):
         d = tempfile.mkdtemp(); good_site(d)
         w(d, "index.html", GOOD % ("Home", "", '<script src="https://cloud.umami.is/script.js"></script><script src="https://cdn.x.test/lib-1.0.js"></script><a href="privacy.html">p</a>'))
@@ -332,7 +332,7 @@ class Pally66a6882(unittest.TestCase):
             r = pa.audit(url, delay=0, allow_private=True)
             self.assertEqual(r["pages"], 0)
             self.assertTrue(any("disallow" in f["message"].lower() for f in r["findings"]))
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_robots_404_allows_crawl(self):
         class H(Quiet):
@@ -345,7 +345,7 @@ class Pally66a6882(unittest.TestCase):
             r = pa.audit(url, delay=0, allow_private=True)
             self.assertEqual(r["pages"], 1)   # crawled despite missing robots.txt
             self.assertTrue(any(f["code"] == "robots" and "404" in f["message"] for f in r["findings"]))
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_query_variants_fetched_once(self):
         hits = []
@@ -360,7 +360,7 @@ class Pally66a6882(unittest.TestCase):
             r = pa.audit(url, delay=0, allow_private=True)
             self.assertEqual(hits.count("/"), 1, hits)   # /?a=1 and /?a=2 normalize to / : one fetch, not three
             self.assertEqual(r["pages"], 1)
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_csv_cells_with_leading_whitespace_and_newlines_are_forced_text(self):
         self.assertEqual(pa.safe(" hello"), "' hello")
@@ -437,7 +437,7 @@ class PallyV024(unittest.TestCase):
             rob = r["findings"]
             self.assertTrue(any(f["code"] == "robots" and f["severity"] == "high" and "network error" in f["message"] and "fail closed" in f["message"] for f in rob), [f["message"] for f in rob])
             self.assertFalse(any(f["code"] == "broken-link" and "Start page" in f["message"] for f in rob))   # not mislabeled as unreachable
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_robots_2xx_variants(self):
         for status, body, expect_private in ((200, b"User-agent: *\nDisallow: /private/\n", False), (201, b"User-agent: *\nDisallow: /private/\n", False), (206, b"User-agent: *\nDisallow: /private/\n", False), (204, b"", True), (299, b"", True)):   # every 2xx carries the rules; 204/299 with no rules = no restrictions
@@ -455,7 +455,7 @@ class PallyV024(unittest.TestCase):
             try:
                 pa.audit(url, delay=0, allow_private=True)
                 self.assertEqual("/private/x.html" in hits, expect_private, (status, hits))   # 2xx rules parsed; 204/299 (no rules) = no restrictions
-            finally: s.shutdown()
+            finally: s.shutdown(); s.server_close()
 
     def test_robots_429_disallows_everything(self):
         class H(Quiet):
@@ -470,7 +470,7 @@ class PallyV024(unittest.TestCase):
             self.assertEqual(r["status"], "incomplete")   # rate-limited is not a site defect: no score, no pass/fail (Pally)
             self.assertIsNone(r["score"]); self.assertIsNone(r["passed"])
             self.assertTrue(any(f["code"] == "robots" and "429" in f["message"] and "unavailable" in f["message"] and "conservatively" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])   # worded as unavailable AND named as our choice, never an RFC claim, never "disallows this agent"
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_crawl_scope_findings_and_flags(self):
         d = tempfile.mkdtemp(); good_site(d)
@@ -539,7 +539,7 @@ class PallyV026(unittest.TestCase):
             r = pa.audit(url, delay=0, allow_private=True)
             self.assertEqual(r["pages"], 1)   # 403 (any 4xx but 429) = no restrictions per RFC 9309
             self.assertTrue(any(f["code"] == "robots" and "403" in f["message"] and "without restrictions" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_sensitive_query_params_redacted_by_default(self):
         class H(Quiet):
@@ -557,7 +557,7 @@ class PallyV026(unittest.TestCase):
             self.assertTrue(any(f["code"] == "broken-link" and "token=***" in f["message"] and "x=1" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])
             r2 = pa.audit(url + "/?token=secret123&a=1", delay=0, allow_private=True, crawl_queries=True, full_urls=True)
             self.assertIn("secret123", json.dumps(r2))   # --full-urls keeps the original
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_redact_query_unit(self):
         self.assertEqual(pa.redact_query("/p?token=x&a=1"), "/p?token=***&a=1")
@@ -627,7 +627,7 @@ class PallyV029(unittest.TestCase):
             self.assertIn("state=***", open(j, encoding="utf-8").read())
             self.assertIn("nonce=***", open(h, encoding="utf-8").read())
             self.assertIn("cdn.invalid", open(c, encoding="utf-8-sig").read())   # the host itself is fine to show
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_norm_netloc(self):
         self.assertEqual(pa.norm_netloc("http", "EXAMPLE.com:80"), "example.com")       # case + default port
@@ -657,7 +657,7 @@ class PallyV029(unittest.TestCase):
             self.assertTrue(any("429" in m[2] and "/img.png" in m[2] for m in unv), msgs)  # image marked unverified
             self.assertFalse([m for m in msgs if m[0] in ("broken-link", "broken-image")], msgs)   # never "broken"
             self.assertTrue(all(m[1] == "low" for m in unv), unv)
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class CyberV0210(unittest.TestCase):
     """Cyber v0.2.9 round: bracket-nested and compound sensitive keys (user[password], x[state], x_state, x-nonce)
@@ -701,7 +701,7 @@ class CyberV0210(unittest.TestCase):
                 self.assertNotIn("secret2", blob, path)   # bracket-nested script query value gone
                 self.assertNotIn("frag2", blob, path)     # bracket-nested fragment value gone
             self.assertIn("user%5Bpassword%5D=***", open(j, encoding="utf-8").read())   # redacted key visible, value never
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class PallyV0212(unittest.TestCase):
     """Pally v0.2.10 round: long userinfo never leaks as a clipped prefix (any format); start-page 429 is unverified, not broken."""
@@ -738,7 +738,7 @@ class PallyV0212(unittest.TestCase):
                 self.assertNotIn("ulul", blob, path)   # no username prefix survives
                 self.assertNotIn("plpl", blob, path)   # no password prefix survives
             self.assertIn("cdn.invalid/x.js", open(j, encoding="utf-8").read())   # the redacted asset is still named
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
     def test_start_page_429_is_unverified_not_broken(self):
         class H(Quiet):
@@ -752,7 +752,7 @@ class PallyV0212(unittest.TestCase):
             unv = [m for m in msgs if m[0] == "unverified-page"]
             self.assertTrue(any("rate-limited" in m[2] and "audit is incomplete" in m[2] for m in unv), msgs)
             self.assertFalse([m for m in msgs if m[0] == "broken-link"], msgs)   # cannot read as a broken page
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class V0213(unittest.TestCase):
     """Cyber v0.2.12 MEDIUM: credentials nested in a redirect param's URL value (next=, return=, continue=, inner
@@ -823,7 +823,7 @@ class V0213(unittest.TestCase):
                 self.assertNotIn("zz1", blob, path)   # nested state value gone
                 self.assertIn("evil.example", blob, path)   # the redacted host is still named
             self.assertIn("state=***", pa.up.unquote(open(j, encoding="utf-8").read()))
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class V0214(unittest.TestCase):
     """Cyber v0.2.13 round: relative redirect values, triple-encoded values, leading space/C0 noise,
@@ -897,7 +897,7 @@ class V0214(unittest.TestCase):
             flat = open(j, encoding="utf-8").read()
             for _ in range(8): flat = pa.up.unquote(flat)
             self.assertIn("token=***", flat); self.assertIn("***", flat)
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class V0215(unittest.TestCase):
     """Cyber v0.2.14 LOW: backslash-scheme userinfo (http:\\\\u:p@x) - browsers treat \\ as / for special schemes."""
@@ -946,7 +946,7 @@ class V0215(unittest.TestCase):
                 self.assertNotIn("u4:p4", blob, path)   # userinfo stripped in every format
                 self.assertNotIn("u4", blob, path)
                 self.assertIn("x.example", blob, path)   # the redacted host is still named
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class V0216(unittest.TestCase):
     """Cyber v0.2.15 round: WHATWG-style normalization of redirect values (backslash protocol-relative forms,
@@ -1025,7 +1025,7 @@ class V0216(unittest.TestCase):
                 blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
                 self.assertNotIn("u:p", blob, path)   # every variant's userinfo stripped in every format
                 self.assertIn("x.example", blob, path)   # the redacted host is still named
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
 
 class V0219(unittest.TestCase):
     """Cyber v0.2.19: IP literals canonicalize to one origin key across every browser-accepted spelling."""
@@ -1103,10 +1103,61 @@ class V0221(unittest.TestCase):
             self.assertIsNone(r["compliance"]["OWASP secure headers"])   # not 9/9 passed: the checks never ran
             self.assertIsNone(r["compliance"]["GDPR/ePrivacy signals"])
             self.assertEqual(r["compliance"]["Lighthouse/Search SEO"]["run"], 2)   # robots/sitemap really were fetched
-        finally: s.shutdown()
+        finally: s.shutdown(); s.server_close()
         c = pa.compliance([], 0, True)   # the fabricated 100% directly: header families are None, fetched checks stay graded
         self.assertIsNone(c["OWASP secure headers"]); self.assertIsNone(c["GDPR/ePrivacy signals"])
         self.assertEqual(c["CWE passive surface"]["pct"], 100.0)   # the exposed-file probes genuinely run without pages
         c1 = pa.compliance([], 1, True)
         self.assertIsNotNone(c1["OWASP secure headers"])   # one audited page: grading resumes
+class EarlyExitCompliance(unittest.TestCase):
+    """Pally v0.2.22: on an early robots stop (denial, 429, network failure) only the checks that actually RAN are
+    graded - the sitemap fetch and the exposed-file probes never happened, so SEO shows the robots check alone and
+    CWE/OWASP/GDPR come back None."""
+    def _audit_with_robots(self, status, body=b""):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/robots.txt":
+                    self.send_response(status); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", "5"); self.end_headers(); self.wfile.write(b"<html>")
+            def log_message(self, *a): pass
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        try: return pa.audit("http://127.0.0.1:%d/" % s.server_address[1], delay=0, allow_private=True), s
+        except Exception: s.shutdown(); raise
+    def _check_grading(self, r):
+        self.assertEqual(r["pages"], 0)
+        self.assertEqual(r["compliance"]["Lighthouse/Search SEO"], {"run": 1, "passed": 0, "pct": 0.0})   # robots ran and failed; sitemap is not counted
+        for fam in ("CWE passive surface", "OWASP secure headers", "GDPR/ePrivacy signals", "WCAG 2.2 (partial)"):
+            self.assertIsNone(r["compliance"][fam], fam)   # those checks never ran: None, never a pass grade
+    def test_robots_denial(self):
+        r, s = self._audit_with_robots(200, b"User-agent: *\nDisallow: /\n")
+        try:
+            self._check_grading(r); self.assertIs(r["passed"], False)
+            import contextlib, io as _io
+            with contextlib.redirect_stdout(_io.StringIO()):
+                rc = pa.main(["http://127.0.0.1:%d/" % s.server_address[1], "--allow-private", "--delay", "0"])
+            self.assertEqual(rc, 1)   # a clean FAIL: the site refused the crawl
+        finally: s.shutdown(); s.server_close()
+    def test_robots_429(self):
+        r, s = self._audit_with_robots(429)
+        try:
+            self._check_grading(r); self.assertIsNone(r["passed"]); self.assertEqual(r["status"], "incomplete")
+            import contextlib, io as _io
+            with contextlib.redirect_stdout(_io.StringIO()):
+                rc = pa.main(["http://127.0.0.1:%d/" % s.server_address[1], "--allow-private", "--delay", "0"])
+            self.assertEqual(rc, 2)   # rate-limited: neither pass nor fail
+        finally: s.shutdown(); s.server_close()
+    def test_robots_network_failure(self):
+        r = pa.audit("http://127.0.0.1:1/", delay=0, allow_private=True)   # closed port: robots.txt never answered -> fail closed
+        self._check_grading(r); self.assertIs(r["passed"], False)
+        import contextlib, io as _io
+        with contextlib.redirect_stdout(_io.StringIO()):
+            rc = pa.main(["http://127.0.0.1:1/", "--allow-private", "--delay", "0"])
+        self.assertEqual(rc, 1)
+    def test_folder_audit_skips_http_only_site_checks(self):
+        d = tempfile.mkdtemp(); good_site(d)
+        r = pa.audit(d, delay=0)
+        cwe = r["compliance"]["CWE passive surface"]
+        self.assertEqual(cwe["run"], 4 * r["pages"])   # exposed-file probes are HTTP-only: not counted for a folder
+
 if __name__ == "__main__": unittest.main()
