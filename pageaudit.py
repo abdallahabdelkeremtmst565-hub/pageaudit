@@ -6,12 +6,12 @@ audits, OWASP Secure Headers, CWE, GDPR/ePrivacy signals). Passive and read-only
 same-origin GET requests only, robots.txt obeyed, no payloads. Nothing leaves your machine
 except those requests to the site you point it at.
 """
-import argparse, csv, html, http.client, ipaddress, json, os, re, socket, ssl, sys, time
+import argparse, csv, html, http.client, ipaddress, json, os, re, socket, ssl, sys, tempfile, time
 import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.4"
+__version__ = "0.2.8"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -190,7 +190,7 @@ class Source:
                 st, body, _ = self._get(up.urlunsplit((u.scheme, u.netloc, "/robots.txt", "", "")))
                 self.robots_status = st
                 if 200 <= st < 300: self.robots.parse(body.decode("utf-8", "replace").splitlines())   # every 2xx carries the rules (204/empty body = no rules)
-                elif st == 429 or 500 <= st < 600: self.robots.parse(["User-agent: *", "Disallow: /"])   # RFC 9309: 429 counts as unavailable = full disallow
+                elif st == 429 or 500 <= st < 600: self.robots.parse(["User-agent: *", "Disallow: /"])   # 5xx = unreachable: RFC 9309 REQUIRES full disallow. 429 is a 4xx (RFC: unavailable = crawling is allowed); treating it as full disallow is a conservative choice, not the RFC
                 elif st <= 0: self.robots.parse(["User-agent: *", "Disallow: /"])   # fail closed
                 else: self.robots.parse([])   # 404 and other 4xx: no restrictions (RFC 9309)
             except Exception:
@@ -268,6 +268,53 @@ class Source:
 def norm(u, keep_query=False):
     p = up.urlsplit(u); return up.urlunsplit((p.scheme, p.netloc, p.path or "/", p.query if keep_query else "", ""))
 
+SENSITIVE_PARAMS = {"token", "key", "api_key", "apikey", "api-key", "secret", "client_secret", "password", "passwd", "pwd",
+                    "auth", "authenticity_token", "session", "sessionid", "sid", "code", "access_token", "refresh_token",
+                    "id_token", "signature", "sig", "jwt", "credential", "private_key"}
+def _sensitive(k):
+    k = k.lower()
+    return (k in SENSITIVE_PARAMS or k.startswith(("sig", "signature"))
+            or k.endswith(("token", "key")))   # plain suffix: csrfmiddlewaretoken/requesttoken carry no separator; over-redacting is the safe direction
+def _redact_pairs(text):
+    """Redact sensitive values in a query or fragment string. Splits on & AND ; (both are separators in the wild;
+    parse_qsl alone misses ;). Byte-identical when nothing is redacted; on a rebuild every name/value is re-quoted
+    so an encoded separator (%26) inside a benign value can never leak out as a real one."""
+    pieces = []
+    for pc in re.split("[&;]", text):
+        k, eq, v = pc.partition("=")
+        pieces.append((up.unquote_plus(k), eq, up.unquote_plus(v)))   # decode once, re-quote once: a%26b round-trips as a%26b, never as a real &
+    if not any(eq and _sensitive(k) for k, eq, _v in pieces): return text   # detection on the DECODED key: tok%65n cannot dodge it
+    out = []
+    for k, eq, v in pieces:
+        if eq and _sensitive(k): out.append(up.quote(k, safe="") + "=***")
+        elif eq: out.append(up.quote(k, safe="") + "=" + up.quote(v, safe=""))
+        else: out.append(up.quote(k, safe=""))
+    return "&".join(out)
+def redact_query(u):
+    """Sensitive query AND fragment values (token=, *_key, api-key, #access_token=, ...) become ***: a report gets shared,
+    so it must not carry credentials the crawl happened to see. URLs with nothing sensitive pass through byte-identical."""
+    try:
+        p = up.urlsplit(u)
+        q = _redact_pairs(p.query) if p.query else p.query
+        frag = _redact_pairs(p.fragment) if p.fragment else p.fragment
+        if q == p.query and frag == p.fragment: return u
+        return up.urlunsplit((p.scheme, p.netloc, p.path, q, frag))
+    except Exception: return u
+def redact_target(t):
+    """The target as reports may show it: no userinfo (public_target), no fragment at all, sensitive query values ***."""
+    try:
+        p = up.urlsplit(public_target(t))
+        return up.urlunsplit((p.scheme, p.netloc, p.path, _redact_pairs(p.query) if p.query else "", ""))
+    except Exception: return public_target(t)
+def redact_text(t):
+    """Redact sensitive query/fragment values inside every URL or path token of a free-text finding message."""
+    return " ".join(redact_query(tok) if ("?" in tok or "#" in tok) else tok for tok in t.split(" "))
+def redact_findings(findings):
+    for f in findings:
+        f["message"] = redact_text(f["message"])
+        if f["page"]: f["page"] = redact_query(f["page"])
+    return findings
+
 
 def public_target(t):
     """The target as reports may show it: userinfo (http://user:pass@host/) is never echoed anywhere."""
@@ -335,17 +382,19 @@ def compliance(findings, pages, is_url):
     return out
 
 
-def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, deadline=FETCH_DEADLINE, total_deadline=300, max_link_checks=60, crawl_queries=False, include_ext=()):
+def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, deadline=FETCH_DEADLINE, total_deadline=300, max_link_checks=60, crawl_queries=False, include_ext=(), full_urls=False):
     src = Source(target, delay, allow_private, deadline=deadline)
     W = STRICT if strict else NORMAL
     findings, pages = [], {}
     if src.kind == "url" and not src.robots.can_fetch(UA, src.start):
         if (src.robots_status or 0) <= 0: why = "robots.txt could not be fetched (network error or timeout), so the crawl stopped: without the rules, fetching could hit pages the owner excluded (fail closed)"
+        elif src.robots_status == 429: why = "robots.txt answered 429 Too Many Requests; RFC 9309 reads a 4xx as unavailable (which permits crawling), but this audit conservatively treats 429 as unavailable = a full disallow"
         elif 500 <= src.robots_status < 600: why = "robots.txt was unavailable (status %s), which RFC 9309 reads as a full disallow" % src.robots_status
         else: why = "robots.txt disallows this agent"
         findings.append(F("high", "robots", "Nothing crawled: " + why, "/", "Fix /robots.txt or allow the audit agent"))
         findings.sort(key=lambda f: f["severity"])
-        return {"tool": "PageAudit " + __version__, "target": public_target(target), "mode": "strict" if strict else "normal",
+        if not full_urls: redact_findings(findings)
+        return {"tool": "PageAudit " + __version__, "target": public_target(target) if full_urls else redact_target(target), "mode": "strict" if strict else "normal",
                 "pass_threshold": PASS_STRICT if strict else PASS_NORMAL, "passed": False, "pages": 0, "score": 0, "findings": findings,
                 "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
                 "compliance": compliance(findings, 0, True),
@@ -501,7 +550,8 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     if not pages: score = 0                    # nothing was audited: never a good score
     findings.sort(key=lambda f: ({"high": 0, "medium": 1, "low": 2}[f["severity"]], f["code"], f["page"] or ""))
     need = PASS_STRICT if strict else PASS_NORMAL
-    return {"tool": "PageAudit " + __version__, "target": public_target(target), "mode": "strict" if strict else "normal",
+    if not full_urls: redact_findings(findings)
+    return {"tool": "PageAudit " + __version__, "target": public_target(target) if full_urls else redact_target(target), "mode": "strict" if strict else "normal",
             "pass_threshold": need, "passed": score >= need and len(pages) > 0, "pages": len(pages), "score": score, "findings": findings,
             "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
             "compliance": compliance(findings, len(pages), src.kind == "url"),
@@ -543,20 +593,30 @@ def main(argv=None):
     ap.add_argument("--fail-under", type=int, help="exit 1 if score is below this (default: the mode's pass mark)")
     ap.add_argument("--allow-private", action="store_true", help="allow localhost/LAN URLs (your own preview)")
     ap.add_argument("--crawl-queries", action="store_true", help="audit every query-string variant instead of one fetch per path")
+    ap.add_argument("--full-urls", action="store_true", help="keep full query strings in reports (default: sensitive query params like token= or key= are redacted to ***)")
     ap.add_argument("--include-ext", default="", help="also audit dynamic page extensions, comma-separated (e.g. php,asp)")
     ap.add_argument("--version", action="version", version=__version__)
     a = ap.parse_args(argv)
     a.max_pages = max(1, min(a.max_pages, 500)); a.delay = max(0.0, a.delay)
     r = audit(a.target, a.max_pages, a.delay, a.allow_private, a.strict, total_deadline=a.deadline,
-              crawl_queries=a.crawl_queries, include_ext=[e for e in a.include_ext.split(",") if e])
-    if a.html:
-        with open(a.html, "w", encoding="utf-8") as f: f.write(to_html(r))
-    if a.json:
-        with open(a.json, "w", encoding="utf-8") as f: json.dump(r, f, indent=1)
+              crawl_queries=a.crawl_queries, include_ext=[e for e in a.include_ext.split(",") if e], full_urls=a.full_urls)
+    def atomic_write(path, text, enc="utf-8"):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".pageaudit-", suffix=".tmp")   # exclusive, random: no predictable path, and a crash never leaves a half-written report
+        try:
+            with os.fdopen(fd, "w", encoding=enc, newline="") as f: f.write(text)
+            os.replace(tmp, path)
+        except BaseException:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
+    if a.html: atomic_write(a.html, to_html(r))
+    if a.json: atomic_write(a.json, json.dumps(r, indent=1))
     if a.csv:
-        with open(a.csv, "w", encoding="utf-8-sig", newline="") as f:   # BOM so Excel reads UTF-8; escaping happens per cell below, before any byte is written
-            wr = csv.writer(f); wr.writerow(["severity", "code", "message", "page", "fix", "standard", "rule"])
-            for x in r["findings"]: wr.writerow([safe(x[k] or "") for k in ("severity", "code", "message", "page", "fix", "standard", "rule")])
+        import io as _io
+        buf = _io.StringIO()   # BOM so Excel reads UTF-8; escaping happens per cell below, before any byte is written
+        wr = csv.writer(buf); wr.writerow(["severity", "code", "message", "page", "fix", "standard", "rule"])
+        for x in r["findings"]: wr.writerow([safe(x[k] or "") for k in ("severity", "code", "message", "page", "fix", "standard", "rule")])
+        atomic_write(a.csv, buf.getvalue(), enc="utf-8-sig")
     print("%s: score %d/100 (%s, %s mode), %d page(s), %d high / %d medium / %d low" % (r["target"], r["score"], "PASS" if r["passed"] else "FAIL", r["mode"], r["pages"], r["counts"]["high"], r["counts"]["medium"], r["counts"]["low"]))
     for f in r["findings"][:15]: print(" [%s] %s (%s) [%s]" % (f["severity"], f["message"], f["page"] or "site", f["rule"] or f["code"]))
     limit = a.fail_under if a.fail_under is not None else r["pass_threshold"]
