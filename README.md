@@ -1,4 +1,4 @@
-# PageAudit 0.2.10
+# PageAudit 0.2.11
 
 Local, passive, privacy-first site audit. One Python file, standard library only, no account, no upload.
 
