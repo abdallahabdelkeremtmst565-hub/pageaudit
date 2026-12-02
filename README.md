@@ -6,7 +6,7 @@ Local, passive, privacy-first site audit. One Python file, standard library only
     python pageaudit.py https://example.com --html report.html --csv findings.csv
     python pageaudit.py https://example.com --strict  # heavier weights, pass mark 90 (normal: 80)
 
-Exit code is 1 when the score is under the pass mark (or under --fail-under), so it works in CI.
+Exit code is 1 when the score is under the pass mark (or under --fail-under), so it works in CI. Exit code 2 means the audit was incomplete: the start page (or robots.txt) was rate-limited (HTTP 429), so the JSON score and passed are null and the score prints as n.a. - retry the audit later instead of reading it as a failure.
 
 The crawl audits HTML pages only: links to other extensions (.pdf, .php, ...) are skipped and reported, and links that differ only by query string are folded into one page and reported. Pass --include-ext php to audit dynamic pages, --crawl-queries to audit every query variant. Reports redact the values of sensitive query parameters (token=, key=, secret=, password=, auth=, session=, code=, state=, nonce= and friends) to *** and strip any URL userinfo (user:pass@host) by default, recursively inside nested redirect parameters (next=, return=, ...) up to five levels with anything deeper replaced by ***, so a shared report cannot leak credentials the crawl happened to see; pass --full-urls to keep the original URLs. Two redaction limits, stated plainly: nested non-http(s) schemes (an ftp:// URL with userinfo carried inside a redirect parameter) are not recursed one level further down, since a browser cannot navigate to them from a page anyway; and the fail-closed authority rule can display a word:word@host value as the host only, treating the word:word part as userinfo even in the rare case it was not.
 
@@ -44,4 +44,4 @@ Notes: pages are identified by scheme, host and path, so query-only variants (?a
 100 minus 8 per high, 3 per medium, 1 per low finding; each check counts at most 3 times. `--strict`: 10 / 4 / 2 and a pass mark of 90. The score is PageAudit's own weighted signal over the checks it ran, not a standards-conformance score.
 
 ## Tests
-`python test.py` (50 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
+`python test.py` (92 tests: planted defects, clean site = 100, headers/cookies/CORS/exposed files on a local server, WCAG cases, strict mode, SSRF address ranges including CGNAT, one-time DNS resolution, slow-drip deadline, redirect labelling, cache cap, CSV and XSS). MIT license.
