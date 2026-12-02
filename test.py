@@ -654,4 +654,328 @@ class CyberV0210(unittest.TestCase):
             self.assertIn("user%5Bpassword%5D=***", open(j, encoding="utf-8").read())   # redacted key visible, value never
         finally: s.shutdown()
 
+class PallyV0212(unittest.TestCase):
+    """Pally v0.2.10 round: long userinfo never leaks as a clipped prefix (any format); start-page 429 is unverified, not broken."""
+
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+    def test_clip_redacts_before_clipping(self):
+        long_u, long_p = "user" * 20, "pass" * 20   # 80 chars each: past every message clip
+        out = pa._clip("http://%s:%s@cdn.invalid/x.js" % (long_u, long_p))
+        self.assertNotIn("user", out); self.assertNotIn("pass", out); self.assertEqual(out, "http://cdn.invalid/x.js")   # scheme + host kept, credentials gone
+
+    def test_long_userinfo_no_prefix_in_json_html_csv(self):
+        long_u, long_p = "ul" * 40, "pl" * 40   # 80 chars each, longer than every clip
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                if self.path.startswith("/img"):
+                    self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1>'
+                                  + ('<script src="http://%s:%s@cdn.invalid/x.js"></script>' % (long_u, long_p)).encode()
+                                  + ('<img src="http://%s:%s@127.0.0.1:%d/img.png">' % (long_u, long_p, self.server.server_address[1])).encode()
+                                  + b'</body></html>')
+        s, base = self._serve(H)
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([base + "/", "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                self.assertNotIn("ulul", blob, path)   # no username prefix survives
+                self.assertNotIn("plpl", blob, path)   # no password prefix survives
+            self.assertIn("cdn.invalid/x.js", open(j, encoding="utf-8").read())   # the redacted asset is still named
+        finally: s.shutdown()
+
+    def test_start_page_429_is_unverified_not_broken(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(429); self.end_headers()
+        s, base = self._serve(H)
+        try:
+            r = pa.audit(base + "/", delay=0, allow_private=True)
+            msgs = [(f["code"], f["severity"], f["message"]) for f in r["findings"]]
+            unv = [m for m in msgs if m[0] == "unverified-page"]
+            self.assertTrue(any("rate-limited" in m[2] and "audit is incomplete" in m[2] for m in unv), msgs)
+            self.assertFalse([m for m in msgs if m[0] == "broken-link"], msgs)   # cannot read as a broken page
+        finally: s.shutdown()
+
+class V0213(unittest.TestCase):
+    """Cyber v0.2.12 MEDIUM: credentials nested in a redirect param's URL value (next=, return=, continue=, inner
+    query values, percent-encoded and double-encoded) are redacted recursively, depth-capped at 3."""
+
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+    def test_redirect_param_userinfo_redacted(self):
+        r = pa.redact_query("/go?next=http://user:pw@evil.example/x")
+        self.assertNotIn("user", r); self.assertNotIn("pw", r); self.assertIn("evil.example", r)
+        for name in ("return", "continue"):
+            r = pa.redact_query("/go?%s=https://alice:secret@h.example/cb" % name)
+            self.assertNotIn("alice", r); self.assertNotIn("secret", r)
+
+    def test_inner_query_values_redacted(self):
+        r = pa.redact_query("/go?return=https://user:pass@host.example/cb%3Fstate%3Dabc")
+        self.assertNotIn("user", r); self.assertNotIn("pass", r); self.assertNotIn("abc", r)
+        self.assertIn("state=***", pa.up.unquote(r))   # the inner sensitive key is redacted, not dropped
+        self.assertIn("host.example/cb", pa.up.unquote(r))   # the redirect target itself survives
+
+    def test_protocol_relative_and_double_encoded(self):
+        r = pa.redact_query("/go?next=//user:pw@evil.example/x")
+        self.assertNotIn("user", r); self.assertNotIn("pw", r)
+        r = pa.redact_query("/go?next=http%253A%252F%252Fuser%253Apw%2540evil.example%252Fx")   # double-encoded
+        self.assertNotIn("pw", r)
+        self.assertEqual(pa.up.unquote(pa.up.unquote(r)), "/go?next=http://evil.example/x")   # same nesting, creds gone
+
+    def test_benign_redirect_value_byte_identical(self):
+        u = "/go?next=https://example.com/clean?a=1"
+        self.assertEqual(pa.redact_query(u), u)   # nothing sensitive inside: untouched
+
+    def test_depth_cap(self):
+        l7 = "http://u7:p7@e7.example/"
+        prev = l7
+        for i in range(6, 1, -1):   # l6 .. l2, each wrapping the previous level in its next= param
+            prev = "http://u%d:p%d@e%d.example/go?next=%s" % (i, i, i, pa.up.quote(prev, safe=""))
+        r = pa.redact_query("/go?next=" + pa.up.quote(prev, safe=""))
+        for i in range(2, 8): self.assertNotIn("p%d" % i, r)   # levels inside the cap: userinfo stripped
+        flat = r
+        for _ in range(8): flat = pa.up.unquote(flat)
+        self.assertIn("***", flat)   # level 7 is past the depth cap of 5: fails closed to *** (v0.2.14), never survives
+        self.assertNotIn("e7.example", flat)   # the uninspected value is replaced whole, host and all
+
+    def test_clip_after_redact_long_nested_creds(self):
+        u = "http://site.example/go?next=http://%s:%s@evil.example/x" % ("u" * 80, "p" * 80)
+        out = pa._clip(u)
+        self.assertNotIn("uuuu", out); self.assertNotIn("pppp", out)   # redact first, then clip: no credential prefix
+        self.assertIn("evil.example", pa.up.unquote(out))
+
+    def test_nested_creds_redacted_in_json_html_csv(self):
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(b'<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1>'
+                                  b'<script src="http://cdn.invalid/go?next=http://user:pass@evil.example/x.js%3Fstate%3Dzz1"></script></body></html>')
+        s, base = self._serve(H)
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([base + "/", "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                self.assertNotIn("user:pass", blob, path)   # nested userinfo stripped in every format
+                self.assertNotIn("zz1", blob, path)   # nested state value gone
+                self.assertIn("evil.example", blob, path)   # the redacted host is still named
+            self.assertIn("state=***", pa.up.unquote(open(j, encoding="utf-8").read()))
+        finally: s.shutdown()
+
+class V0214(unittest.TestCase):
+    """Cyber v0.2.13 round: relative redirect values, triple-encoded values, leading space/C0 noise,
+    depth cap raised to 5 with fail-closed *** past it."""
+
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+    def test_relative_redirect_value_redacted(self):
+        r = pa.redact_query("/go?next=/dashboard?token=abc123")
+        self.assertNotIn("abc123", r)
+        self.assertIn("token=***", pa.up.unquote(r))
+        self.assertEqual(pa.redact_query("/go?next=/dashboard"), "/go?next=/dashboard")   # benign relative: byte-identical
+        r = pa.redact_query("/go?dest=/a/b?session=s9&q=1")   # bare relative path with a query, no leading-slash ambiguity
+        self.assertNotIn("s9", r); self.assertIn("session=***", pa.up.unquote(r))
+
+    def test_triple_encoded_value_redacted(self):
+        raw = "http://nstdU:nstdP@e.example/x"
+        enc = raw
+        for _ in range(3): enc = pa.up.quote(enc, safe="")
+        r = pa.redact_query("/go?next=" + enc)
+        self.assertNotIn("nstdP", r)
+        flat = r
+        for _ in range(4): flat = pa.up.unquote(flat)
+        self.assertEqual(flat, "/go?next=http://e.example/x")   # same nesting restored, creds gone
+
+    def test_leading_space_and_c0_redacted(self):
+        for noise in ("%20", "%09", "%00%20"):
+            r = pa.redact_query("/go?next=" + noise + "http://x.example/?token=abc")
+            self.assertNotIn("abc", r, noise)
+            self.assertIn("token=***", pa.up.unquote(r), noise)
+
+    def test_cap5_redacts_then_fails_closed(self):
+        l6 = "http://u6:p6@e6.example/"
+        prev = l6
+        for i in range(5, 1, -1):
+            prev = "http://u%d:p%d@e%d.example/go?next=%s" % (i, i, i, pa.up.quote(prev, safe=""))
+        r = pa.redact_query("/go?next=" + pa.up.quote(prev, safe=""))
+        for i in range(2, 7): self.assertNotIn("p%d" % i, r)   # five nesting levels fully redacted
+
+    def test_all_four_shapes_redacted_in_json_html_csv(self):
+        deep = "http://u6:p6@e6.example/"
+        for i in range(5, 0, -1):
+            deep = "http://h%d.example/go?next=%s" % (i, pa.up.quote(deep, safe=""))
+        tri = "http://nstdU:nstdP@e.example/x"
+        for _ in range(3): tri = pa.up.quote(tri, safe="")
+        urls = [
+            "http://cdn.invalid/a?next=/dashboard?token=abc123",          # relative redirect value
+            "http://cdn.invalid/b?next=" + tri,                           # triple-encoded
+            "http://cdn.invalid/c?next=%20http://x.example/?token=sp1",   # leading space
+            "http://cdn.invalid/d?next=" + pa.up.quote(deep, safe=""),    # 7 levels deep: fails closed
+        ]
+        body = ("<html lang='en'><head><title>fine title here</title><meta name='viewport' content='x'></head><body><h1>a</h1>"
+                + "".join("<script src='%s'></script>" % u for u in urls) + "</body></html>").encode()
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(body)
+        s, base = self._serve(H)
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([base + "/", "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                for leak in ("abc123", "nstdP", "sp1", "p6", "e6.example"):
+                    self.assertNotIn(leak, blob, (path, leak))
+            flat = open(j, encoding="utf-8").read()
+            for _ in range(8): flat = pa.up.unquote(flat)
+            self.assertIn("token=***", flat); self.assertIn("***", flat)
+        finally: s.shutdown()
+
+class V0215(unittest.TestCase):
+    """Cyber v0.2.14 LOW: backslash-scheme userinfo (http:\\\\u:p@x) - browsers treat \\ as / for special schemes."""
+
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+    def test_backslash_scheme_userinfo_redacted(self):
+        variants = [
+            "http:\\\\u:p@x.example/y",   # http:\\\\u:p@x
+            "http:/\\u:p@x.example/y",    # http:/\u:p@x
+            "http:\\/u:p@x.example/y",    # http:\/u:p@x
+            "http:\\\\/u:p@x.example/y",  # mixed run, collapses to //
+            "HTTP:\\\\U:P@x.example/y",   # case-insensitive scheme
+        ]
+        for v in variants:
+            r = pa.redact_query("/go?next=" + v)
+            self.assertNotIn("u:p", r, v)
+            self.assertNotIn("U:P", r, v)
+            self.assertIn("x.example", pa.up.unquote(r), v)   # the host survives
+
+    def test_backslash_scheme_encoded_and_benign(self):
+        r = pa.redact_query("/go?next=http%3A%5C%5Cu%3Ap%40x.example%2Fy")   # %5C-encoded backslashes
+        self.assertNotIn("u:p", r)
+        benign = "/go?next=http:\\\\example.com\\path"   # no userinfo, nothing sensitive
+        self.assertEqual(pa.redact_query(benign), benign)   # byte-identical passthrough
+
+    def test_backslash_scheme_redacted_in_json_html_csv(self):
+        src = "http://cdn.invalid/e?next=http:\\\\u4:p4@x.example/y.js"
+        body = ("<html lang='en'><head><title>fine title here</title><meta name='viewport' content='x'></head><body><h1>a</h1>"
+                "<script src='" + src + "'></script></body></html>").encode()
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(body)
+        s, base = self._serve(H)
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([base + "/", "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                self.assertNotIn("u4:p4", blob, path)   # userinfo stripped in every format
+                self.assertNotIn("u4", blob, path)
+                self.assertIn("x.example", blob, path)   # the redacted host is still named
+        finally: s.shutdown()
+
+class V0216(unittest.TestCase):
+    """Cyber v0.2.15 round: WHATWG-style normalization of redirect values (backslash protocol-relative forms,
+    slash-less http:) plus the fail-closed authority-credential fallback."""
+
+    def _serve(self, handler):
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        return s, "http://127.0.0.1:%d" % s.server_address[1]
+
+    def test_leading_backslash_protocol_relative(self):
+        variants = [
+            "\\\\u:p@x.example/y",   # two leading backslashes: protocol-relative per WHATWG
+            "/\\u:p@x.example/y",    # /\u:p@x
+            "\\/u:p@x.example/y",    # \/u:p@x
+            "\\u:p@x.example/y",     # one leading backslash: 1-2 leading slashes are protocol-relative
+            "/u:p@x.example/y",     # one leading slash: same treatment
+        ]
+        for v in variants:
+            r = pa.redact_query("/go?next=" + v)
+            self.assertNotIn("u:p", r, v)
+            self.assertIn("x.example", pa.up.unquote(r), v)
+
+    def test_slashless_scheme_and_bare_authority(self):
+        r = pa.redact_query("/go?next=http:u:p@x.example/y")   # no slashes at all
+        self.assertNotIn("u:p", r); self.assertIn("x.example", pa.up.unquote(r))
+        r = pa.redact_query("/go?next=u:p@x.example/y")   # bare authority, no scheme
+        self.assertNotIn("u:p", r)
+        self.assertEqual(pa.up.unquote(r), "/go?next=x.example/y")
+        r = pa.redact_query("/go?next=ftp:u:p@x.example/y")   # unrecognized scheme, no slashes
+        self.assertNotIn("u:p", r); self.assertIn("x.example", pa.up.unquote(r))
+
+    def test_fallback_redacts_inner_query_too(self):
+        r = pa.redact_query("/go?next=u:p@x.example/cb?token=t1")
+        self.assertNotIn("u:p", r); self.assertNotIn("t1", r)
+        flat = pa.up.unquote(r)
+        self.assertIn("x.example/cb", flat); self.assertIn("token=***", flat)
+
+    def test_mixed_combos(self):
+        r = pa.redact_query("/go?next=%20%5C%5Cu%3Ap%40x.example/y")   # leading space + encoded backslashes
+        self.assertNotIn("u:p", r); self.assertIn("x.example", pa.up.unquote(r))
+        enc = pa.up.quote("http:u:p@x.example/y", safe="")
+        enc = pa.up.quote(enc, safe="")   # double-encoded slash-less scheme
+        r = pa.redact_query("/go?next=" + enc)
+        self.assertNotIn("u:p", r)
+        flat = r
+        for _ in range(3): flat = pa.up.unquote(flat)
+        self.assertIn("x.example", flat)
+
+    def test_benign_values_byte_identical(self):
+        for u in ("/go?contact=user@example.com",          # email, no colon before the @
+                  "/go?path=C:\\Users\\bob",               # Windows path
+                  "/go?next=/dashboard"):                   # benign relative redirect
+            self.assertEqual(pa.redact_query(u), u, u)
+
+    def test_new_variants_redacted_in_json_html_csv(self):
+        urls = [
+            "http://cdn.invalid/f?next=\\\\u:p@x.example/y.js",
+            "http://cdn.invalid/g?next=/\\u:p@x.example/y.js",
+            "http://cdn.invalid/h?next=http:u:p@x.example/y.js",
+            "http://cdn.invalid/i?next=u:p@x.example/y.js",
+        ]
+        body = ("<html lang='en'><head><title>fine title here</title><meta name='viewport' content='x'></head><body><h1>a</h1>"
+                + "".join("<script src='%s'></script>" % u for u in urls) + "</body></html>").encode()
+        class H(Quiet):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers()
+                self.wfile.write(body)
+        s, base = self._serve(H)
+        try:
+            d = tempfile.mkdtemp()
+            j, h, c = os.path.join(d, "r.json"), os.path.join(d, "r.html"), os.path.join(d, "r.csv")
+            pa.main([base + "/", "--delay", "0", "--allow-private", "--json", j, "--html", h, "--csv", c])
+            for path in (j, h, c):
+                blob = open(path, encoding="utf-8-sig" if path == c else "utf-8").read()
+                self.assertNotIn("u:p", blob, path)   # every variant's userinfo stripped in every format
+                self.assertIn("x.example", blob, path)   # the redacted host is still named
+        finally: s.shutdown()
+
 if __name__ == "__main__": unittest.main()
