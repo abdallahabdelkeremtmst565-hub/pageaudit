@@ -1,4 +1,4 @@
-# PageAudit 0.2.3
+# PageAudit 0.2.10
 
 Local, passive, privacy-first site audit. One Python file, standard library only, no account, no upload.
 
@@ -8,7 +8,7 @@ Local, passive, privacy-first site audit. One Python file, standard library only
 
 Exit code is 1 when the score is under the pass mark (or under --fail-under), so it works in CI.
 
-The crawl audits HTML pages only: links to other extensions (.pdf, .php, ...) are skipped and reported, and links that differ only by query string are folded into one page and reported. Pass --include-ext php to audit dynamic pages, --crawl-queries to audit every query variant. Reports redact the values of sensitive query parameters (token=, key=, secret=, password=, auth=, session=, code= and friends) to *** by default, so a shared report cannot leak credentials the crawl happened to see; pass --full-urls to keep the original URLs.
+The crawl audits HTML pages only: links to other extensions (.pdf, .php, ...) are skipped and reported, and links that differ only by query string are folded into one page and reported. Pass --include-ext php to audit dynamic pages, --crawl-queries to audit every query variant. Reports redact the values of sensitive query parameters (token=, key=, secret=, password=, auth=, session=, code=, state=, nonce= and friends) to *** and strip any URL userinfo (user:pass@host) by default, so a shared report cannot leak credentials the crawl happened to see; pass --full-urls to keep the original URLs.
 
 ## What it checks, and against which standard
 Every finding in the report carries its standard, rule and a link to the public source.
