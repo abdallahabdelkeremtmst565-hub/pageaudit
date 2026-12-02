@@ -122,6 +122,7 @@ class V0218(unittest.TestCase):
             self.assertEqual(r["status"], "incomplete")
             self.assertIsNone(r["score"]); self.assertIsNone(r["passed"])   # not 0, not False: the audit did not run
             self.assertTrue(any(f["code"] == "unverified-page" and "429" in f["message"] for f in r["findings"]))
+            self.assertFalse(any(f["code"].startswith("hdr-") or f["code"] == "cookie-first-load" for f in r["findings"]), [f["code"] for f in r["findings"]])   # zero pages audited: no header grading (Pally)
             page = pa.to_html(r)   # renders without crashing on a null score
             self.assertIn("n.a.", page); self.assertIn("INCOMPLETE", page); self.assertNotIn(">0</div>", page)
             import contextlib, io as _io
@@ -1028,21 +1029,31 @@ class V0216(unittest.TestCase):
 
 class V0219(unittest.TestCase):
     """Cyber v0.2.19: IP literals canonicalize to one origin key across every browser-accepted spelling."""
-    def test_ipv6_compressed_and_mapped(self):
+    def test_ipv6_compressed_and_mapped_stay_distinct(self):
         self.assertEqual(pa.norm_origin("http", "[2001:0DB8:0:0:0:0:0:1]"), ("2001:db8::1", None))   # zero-fill + case folded
-        self.assertEqual(pa.norm_origin("http", "[::ffff:192.0.2.1]"), ("192.0.2.1", None))   # ipv4-mapped unwrapped
-        self.assertEqual(pa.norm_origin("http", "[::ffff:c000:201]"), ("192.0.2.1", None))   # same address, hex spelling
+        self.assertEqual(pa.norm_origin("http", "[::ffff:192.0.2.1]"), ("::ffff:192.0.2.1", None))   # mapped stays IPv6 (Pally: browsers keep it distinct from plain IPv4); one spelling on every Python
+        self.assertEqual(pa.norm_origin("http", "[::ffff:c000:201]"), ("::ffff:192.0.2.1", None))   # hex spelling of the same mapped literal folds to it
+        self.assertNotEqual(pa.norm_origin("http", "[::ffff:192.0.2.1]"), pa.norm_origin("http", "192.0.2.1"))
         src = object.__new__(pa.Source); src.origin = ("http",) + pa.norm_origin("http", "192.0.2.1")
-        self.assertTrue(src.same_origin("http://[::ffff:192.0.2.1]/x"))
+        self.assertFalse(src.same_origin("http://[::ffff:192.0.2.1]/x"))
     def test_inet_aton_forms(self):
-        for form in ("2130706433", "0x7f000001", "0X7F000001", "127.1", "127.0.1"):
-            self.assertEqual(pa.norm_origin("http", form), ("127.0.0.1", None), form)
+        for form in ("2130706433", "0x7f000001", "0X7F000001", "127.1", "127.0.1", "0177.0.0.1"):
+            self.assertEqual(pa.norm_origin("http", form), ("127.0.0.1", None), form)   # WHATWG: single int, hex, short dotted, octal
         src = object.__new__(pa.Source); src.origin = ("http",) + pa.norm_origin("http", "127.0.0.1")
         self.assertTrue(src.same_origin("http://2130706433/x"))   # single-int
         self.assertTrue(src.same_origin("http://0x7f000001/x"))   # hex
         self.assertFalse(src.same_origin("http://127.2/x"))       # 127.0.0.2: a different host
-    def test_non_ip_and_octal_left_alone(self):
-        self.assertEqual(pa.norm_origin("http", "example.com"), ("example.com", None))
-        self.assertEqual(pa.norm_origin("http", "010.1.2.3"), ("010.1.2.3", None))   # WHATWG: a DNS name, not 8.1.2.3
-        self.assertEqual(pa.norm_origin("http", "999.1.1.1"), ("999.1.1.1", None))   # out of range: a DNS name
+    def test_whatwg_ipv4_vectors(self):
+        good = {"010.1.2.3": "8.1.2.3", "0.0.0.0": "0.0.0.0", "0": "0.0.0.0", "0377.0377.0377.0377": "255.255.255.255",
+                "0xffffffff": "255.255.255.255", "4294967295": "255.255.255.255", "127.0.0.0x1": "127.0.0.1",
+                "1.2.3": "1.2.0.3", "127.0.0.1.": "127.0.0.1"}
+        for form, want in good.items():
+            self.assertEqual(pa.norm_origin("http", form), (want, None), form)
+        for form in ("08.1.2.3", "0x100000000", "4294967296", "256.1.1.1", "1.2.3.4.5", "1..2.3", "0xg.1.1.1", "example.com"):
+            self.assertEqual(pa.norm_origin("http", form), (form, None), form)   # not an IP literal: stays a DNS name
+    def test_scoped_ipv6_stays_distinct(self):
+        a = pa.norm_origin("http", "[::ffff:127.0.0.1%25eth0]"); b = pa.norm_origin("http", "[::ffff:127.0.0.1%25eth1]")
+        self.assertNotEqual(a, b)   # zones differ: the ipv4-mapped unwrap must not merge them (cyber)
+        self.assertNotEqual(a, pa.norm_origin("http", "127.0.0.1"))   # a scoped mapped literal is not the plain address
+        self.assertIn("eth0", a[0])
 if __name__ == "__main__": unittest.main()
