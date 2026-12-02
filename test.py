@@ -93,6 +93,52 @@ class Served(unittest.TestCase):
         r = pa.audit("http://127.0.0.1:1/", delay=0, allow_private=True)   # robots.txt unreachable too: fail closed
         self.assertIn("robots", codes(r)); self.assertTrue(any("fail closed" in f["message"] for f in r["findings"]))
 
+
+class V0218(unittest.TestCase):
+    """Pally v0.2.18: IPv6 origin keys never collide; a rate-limited start page is 'incomplete' (score/passed null, exit 2), not a 0-score FAIL."""
+
+    def test_ipv6_origin_no_collision(self):
+        self.assertEqual(pa.norm_netloc("http", "[2001:db8::1]:8080"), "[2001:db8::1]:8080")
+        self.assertEqual(pa.norm_netloc("http", "[2001:db8::1:8080]"), "[2001:db8::1:8080]")   # no port: the last group is part of the address
+        self.assertNotEqual(pa.norm_netloc("http", "[2001:db8::1]:8080"), pa.norm_netloc("http", "[2001:db8::1:8080]"))   # the v0.2.17 collision
+        self.assertEqual(pa.norm_origin("https", "[2001:DB8::1]:443"), ("2001:db8::1", None))   # case folded, default port dropped
+        self.assertEqual(pa.norm_origin("http", "EXAMPLE.com:80"), ("example.com", None))
+        src = object.__new__(pa.Source); src.origin = ("http",) + pa.norm_origin("http", "[2001:db8::1]:8080")   # no network
+        self.assertTrue(src.same_origin("http://[2001:DB8::1]:8080/x"))
+        self.assertFalse(src.same_origin("http://[2001:db8::1:8080]/x"))   # different origin: not same-host
+        self.assertFalse(src.same_origin("http://[2001:db8::1]/x"))
+
+    def test_start_429_is_incomplete(self):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(429); self.end_headers()
+            def log_message(self, *a): pass
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/" % s.server_address[1]
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["status"], "incomplete")
+            self.assertIsNone(r["score"]); self.assertIsNone(r["passed"])   # not 0, not False: the audit did not run
+            self.assertTrue(any(f["code"] == "unverified-page" and "429" in f["message"] for f in r["findings"]))
+            page = pa.to_html(r)   # renders without crashing on a null score
+            self.assertIn("n.a.", page); self.assertIn("INCOMPLETE", page); self.assertNotIn(">0</div>", page)
+            import contextlib, io as _io
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = pa.main([url, "--allow-private", "--delay", "0"])
+            self.assertEqual(rc, 2)   # distinct from pass (0) and fail (1): CI must not read rate limiting as a defect
+            self.assertIn("INCOMPLETE", buf.getvalue())
+        finally: s.shutdown()
+
+    def test_clean_run_stays_complete(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "index.html"), "w") as f:
+            f.write('<html lang="en"><head><title>fine title here</title><meta name="viewport" content="x"></head><body><h1>a</h1></body></html>')
+        r = pa.audit(d)
+        self.assertEqual(r["status"], "complete"); self.assertIsNotNone(r["score"]); self.assertIsNotNone(r["passed"])
+
 class Csv(unittest.TestCase):
     def test_csv_export_and_formula_guard(self):
         import csv
@@ -420,6 +466,8 @@ class PallyV024(unittest.TestCase):
         try:
             r = pa.audit(url, delay=0, allow_private=True)
             self.assertEqual(r["pages"], 0)   # 429 = full disallow is our conservative choice (RFC 9309 reads 4xx as unavailable = crawl allowed; only 5xx forces disallow)
+            self.assertEqual(r["status"], "incomplete")   # rate-limited is not a site defect: no score, no pass/fail (Pally)
+            self.assertIsNone(r["score"]); self.assertIsNone(r["passed"])
             self.assertTrue(any(f["code"] == "robots" and "429" in f["message"] and "unavailable" in f["message"] and "conservatively" in f["message"] for f in r["findings"]), [f["message"] for f in r["findings"]])   # worded as unavailable AND named as our choice, never an RFC claim, never "disallows this agent"
         finally: s.shutdown()
 
@@ -586,7 +634,7 @@ class PallyV029(unittest.TestCase):
         self.assertEqual(pa.norm_netloc("https", "example.com:8443"), "example.com:8443")   # non-default kept
         self.assertEqual(pa.norm_netloc("http", "user:pass@example.com"), "example.com")    # userinfo out
         self.assertEqual(pa.norm_netloc("https", "b\u00fccher.de"), "xn--bcher-kva.de")    # IDNA
-        src = object.__new__(pa.Source); src.origin = ("http", "example.com")   # no network
+        src = object.__new__(pa.Source); src.origin = ("http", "example.com", None)   # no network
         self.assertTrue(src.same_origin("HTTP://Example.COM:80/x"))
         self.assertFalse(src.same_origin("http://example.com:8080/x"))
         self.assertFalse(src.same_origin("https://example.com/x"))
