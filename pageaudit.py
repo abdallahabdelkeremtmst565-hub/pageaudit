@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.18"
+__version__ = "0.2.19"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -364,13 +364,40 @@ def _bare_netloc(p):
         if p.port: host += ":%d" % p.port
     except ValueError: pass
     return host
+def _ipv4_number(part):
+    """One WHATWG IPv4 number: 0x hex, or decimal ASCII digits without a leading zero (octal-looking parts are NOT IPs - browsers resolve them as DNS names, and treating them as addresses would merge distinct origins)."""
+    try:
+        if part.lower().startswith("0x"): return int(part, 16)
+        if not part or not part.isascii() or not part.isdigit(): return None
+        if len(part) > 1 and part.startswith("0"): return None
+        return int(part)
+    except ValueError: return None
+
+def canon_host(host):
+    """Canonical IP literal for origin keys (cyber): IPv6 compressed with ipv4-mapped unwrapped ([2001:0DB8::1] and [2001:db8::1] are one host); WHATWG IPv4 forms - single int, hex, short dotted - to dotted-quad (2130706433 = 0x7f000001 = 127.1 = 127.0.0.1). None when not an IP literal."""
+    try:
+        ip = ipaddress.ip_address(host)
+        return (getattr(ip, "ipv4_mapped", None) or ip).compressed
+    except ValueError: pass
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4): return None
+    nums = [_ipv4_number(p) for p in parts]
+    if any(n is None for n in nums): return None
+    if any(n > 255 for n in nums[:-1]) or nums[-1] >= 256 ** (5 - len(nums)): return None
+    val = nums[-1]
+    for i, n in enumerate(nums[:-1]): val += n << (8 * (3 - i))
+    return str(ipaddress.IPv4Address(val))
+
 def norm_origin(scheme, netloc):
     """Structured origin key (host, port): host lowercased and IDNA-encoded, userinfo removed, a default port is None. Compared as a tuple so [2001:db8::1]:8080 and [2001:db8::1:8080] can never collide (Pally)."""
     try:
         sp = up.urlsplit("//" + netloc)
         host = (sp.hostname or "").lower()
-        try: host = host.encode("idna").decode("ascii")
-        except (UnicodeError, ValueError): pass
+        canon = canon_host(host)
+        if canon: host = canon
+        else:
+            try: host = host.encode("idna").decode("ascii")
+            except (UnicodeError, ValueError): pass
         port = sp.port
     except ValueError: return (netloc.split("@")[-1].lower(), None)
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443): port = None
