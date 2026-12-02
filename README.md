@@ -1,4 +1,4 @@
-# PageAudit 0.2.11
+# PageAudit 0.2.17
 
 Local, passive, privacy-first site audit. One Python file, standard library only, no account, no upload.
 
@@ -8,7 +8,7 @@ Local, passive, privacy-first site audit. One Python file, standard library only
 
 Exit code is 1 when the score is under the pass mark (or under --fail-under), so it works in CI.
 
-The crawl audits HTML pages only: links to other extensions (.pdf, .php, ...) are skipped and reported, and links that differ only by query string are folded into one page and reported. Pass --include-ext php to audit dynamic pages, --crawl-queries to audit every query variant. Reports redact the values of sensitive query parameters (token=, key=, secret=, password=, auth=, session=, code=, state=, nonce= and friends) to *** and strip any URL userinfo (user:pass@host) by default, so a shared report cannot leak credentials the crawl happened to see; pass --full-urls to keep the original URLs.
+The crawl audits HTML pages only: links to other extensions (.pdf, .php, ...) are skipped and reported, and links that differ only by query string are folded into one page and reported. Pass --include-ext php to audit dynamic pages, --crawl-queries to audit every query variant. Reports redact the values of sensitive query parameters (token=, key=, secret=, password=, auth=, session=, code=, state=, nonce= and friends) to *** and strip any URL userinfo (user:pass@host) by default, recursively inside nested redirect parameters (next=, return=, ...) up to five levels with anything deeper replaced by ***, so a shared report cannot leak credentials the crawl happened to see; pass --full-urls to keep the original URLs. Two redaction limits, stated plainly: nested non-http(s) schemes (an ftp:// URL with userinfo carried inside a redirect parameter) are not recursed one level further down, since a browser cannot navigate to them from a page anyway; and the fail-closed authority rule can display a word:word@host value as the host only, treating the word:word part as userinfo even in the rare case it was not.
 
 ## What it checks, and against which standard
 Every finding in the report carries its standard, rule and a link to the public source.
