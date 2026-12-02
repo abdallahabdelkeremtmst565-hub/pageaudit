@@ -1056,4 +1056,57 @@ class V0219(unittest.TestCase):
         self.assertNotEqual(a, b)   # zones differ: the ipv4-mapped unwrap must not merge them (cyber)
         self.assertNotEqual(a, pa.norm_origin("http", "127.0.0.1"))   # a scoped mapped literal is not the plain address
         self.assertIn("eth0", a[0])
+class V0221(unittest.TestCase):
+    """Pally v0.2.21: strict WHATWG hex host digits, cookie attributes parsed as tokens, zero-pages compliance gating."""
+
+    def test_hex_host_digits_are_strict(self):
+        self.assertIsNone(pa.canon_host("0x_7f000001"))   # the reproduction: Python's int(p, 16) accepted the underscore
+        self.assertIsNone(pa.canon_host("+0x7f000001")); self.assertIsNone(pa.canon_host(" 0x7f000001"))
+        self.assertIsNone(pa.canon_host("0x")); self.assertIsNone(pa.canon_host("0xG1")); self.assertIsNone(pa.canon_host("0x1_"))
+        self.assertEqual(pa.canon_host("0x7f000001"), "127.0.0.1")   # legitimate WHATWG spellings still fold
+        self.assertEqual(pa.canon_host("0X7F000001"), "127.0.0.1")
+        self.assertEqual(pa.canon_host("2130706433"), "127.0.0.1"); self.assertEqual(pa.canon_host("0177.0.0.1"), "127.0.0.1")
+        self.assertEqual(pa.canon_host("127.1"), "127.0.0.1"); self.assertIsNone(pa.canon_host("08"))
+        self.assertIsNone(pa.canon_host("1_2")); self.assertIsNone(pa.canon_host("1.2.3.4_5"))
+
+    def _cookie_flags(self, cookies, https=True):
+        import email.message
+        h = email.message.Message()
+        for c in cookies: h.add_header("Set-Cookie", c)
+        out = []; pa.check_headers(h, https, "/", out)
+        return [f for f in out if f["code"] == "cookie-flags"]
+
+    def test_cookie_attributes_parsed_as_tokens(self):
+        miss = self._cookie_flags(["sid=notsecure-value; Path=/"])   # the reproduction: "secure" inside a VALUE counted as the attribute
+        self.assertEqual(len(miss), 1); self.assertIn("Secure", miss[0]["message"]); self.assertIn("HttpOnly", miss[0]["message"])
+        miss = self._cookie_flags(["pref=seehttponly; Path=/"])
+        self.assertEqual(len(miss), 1); self.assertIn("HttpOnly", miss[0]["message"])
+        miss = self._cookie_flags(["sid=x; SameSite=Secure; HttpOnly"])   # an attribute VALUE naming secure is not the attribute
+        self.assertEqual(len(miss), 1); self.assertIn("Secure", miss[0]["message"]); self.assertNotIn("SameSite", miss[0]["message"])
+        self.assertEqual(self._cookie_flags(["sid=x; Secure; HttpOnly; SameSite=Lax"]), [])
+        self.assertEqual(self._cookie_flags(["sid=x; secure; httponly; samesite=none"]), [])   # case-insensitive
+        self.assertEqual(self._cookie_flags(["sid=x; HttpOnly; SameSite=Strict"], https=False), [])   # http: Secure not required
+
+    def test_zero_pages_audited_grades_nothing(self):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/robots.txt": self.send_response(404); self.end_headers(); return
+                self.send_response(429); self.end_headers()
+            def log_message(self, *a): pass
+        s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        url = "http://127.0.0.1:%d/" % s.server_address[1]
+        try:
+            r = pa.audit(url, delay=0, allow_private=True)
+            self.assertEqual(r["pages"], 0)
+            self.assertFalse(any(f["code"].startswith("hdr-") or f["code"] == "cookie-first-load" for f in r["findings"]))   # gated, as before
+            self.assertIsNone(r["compliance"]["OWASP secure headers"])   # not 9/9 passed: the checks never ran
+            self.assertIsNone(r["compliance"]["GDPR/ePrivacy signals"])
+            self.assertEqual(r["compliance"]["Lighthouse/Search SEO"]["run"], 2)   # robots/sitemap really were fetched
+        finally: s.shutdown()
+        c = pa.compliance([], 0, True)   # the fabricated 100% directly: header families are None, fetched checks stay graded
+        self.assertIsNone(c["OWASP secure headers"]); self.assertIsNone(c["GDPR/ePrivacy signals"])
+        self.assertEqual(c["CWE passive surface"]["pct"], 100.0)   # the exposed-file probes genuinely run without pages
+        c1 = pa.compliance([], 1, True)
+        self.assertIsNotNone(c1["OWASP secure headers"])   # one audited page: grading resumes
 if __name__ == "__main__": unittest.main()
