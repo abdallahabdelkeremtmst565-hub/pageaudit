@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.11"
+__version__ = "0.2.17"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -282,15 +282,74 @@ def _sensitive(k):
     if hit(k): return True
     parts = [s for s in re.split(r"[\[\]_.\-:]+", k) if s]
     return len(parts) > 1 and any(hit(s) for s in parts) or (len(parts) == 1 and parts[0] != k and hit(parts[0]))
-def _redact_pairs(text):
+_URL_NOISE = "".join(map(chr, range(0x21)))   # space and C0 controls: browsers ignore them before a URL, so do we
+_REDIRECT_DEPTH_CAP = 5   # sso -> gateway -> app -> target is not exotic; anything deeper fails closed to ***
+_UNQUOTE_CAP = 4          # triple-encoded redirect values exist in the wild
+
+def _norm_redirect(s):
+    """WHATWG-style normalization of a redirect value, so the redactor sees the same URL the browser would navigate
+    to: leading space/C0 noise stripped, backslashes mapped to slashes, an http(s): scheme always given its //
+    (http:u:p@x -> http://u:p@x), and a leading run of 1-2 slashes (any mix of / and \\) read as protocol-relative."""
+    s = s.lstrip(_URL_NOISE).replace("\\", "/")
+    s = re.sub(r"(?i)^(https?:)/*", r"\1//", s)
+    if s.startswith("/") and not s.startswith("//"): s = "/" + s   # one leading slash reads as protocol-relative here
+    return s
+
+def _authority_creds_stripped(s):
+    """Fail closed on userinfo shapes the URL splitter cannot see: \\\\u:p@x after backslash mapping, a bare u:p@x,
+    ftp:u:p@x without slashes. If the first authority-like segment (before the first / ? #) holds an @ with a :
+    before it, everything up to and including the last @ in that segment is userinfo. Values with a real
+    scheme:// or // netloc return None: redact_query already strips those. A bare user@host with no colon is an
+    email far more often than a credential, so it is left alone."""
+    if s.startswith("//") or re.match(r"(?i)^[a-z][a-z0-9+.-]*://", s): return None
+    seg = re.split(r"[/?#]", s, 1)[0]
+    at = seg.rfind("@")
+    if at == -1 or ":" not in seg[:at]: return None
+    return s[at + 1:]
+
+def _url_shaped(s):
+    """The shapes a redirect param's value takes: an absolute http(s) URL, a protocol-relative one (//host/...),
+    a root-relative path (/dashboard?...), or anything urlsplit parses a query out of."""
+    if re.match(r"(?i)^(https?://|/)", s): return True
+    try: return bool(up.urlsplit(s).query)
+    except Exception: return False
+
+def _redact_nested_value(v, depth):
+    """Redirect params (next=, return=, continue=, ...) carry a whole URL as their value, and that URL can itself hold
+    userinfo or sensitive query keys. The value goes through _norm_redirect (the URL a browser would navigate to),
+    percent-encoded layers are unwrapped one at a time (up to _UNQUOTE_CAP) until the URL shows, and
+    _authority_creds_stripped fails closed on userinfo the splitter cannot see. Redacted output is re-encoded the
+    same number of times so the caller's single re-quote restores the original nesting. Past the depth cap the
+    value fails closed to *** rather than passing uninspected. None when nothing changed."""
+    inner, extra = _norm_redirect(v), 0
+    while not _url_shaped(inner) and extra < _UNQUOTE_CAP:
+        nxt = _norm_redirect(up.unquote(inner))
+        if nxt == inner: break
+        inner, extra = nxt, extra + 1
+    stripped = _authority_creds_stripped(inner)
+    if stripped is not None: inner = stripped
+    if not _url_shaped(inner) and stripped is None: return None
+    if depth >= _REDIRECT_DEPTH_CAP: return "***"   # fail closed: a deeper nest we will not inspect never survives
+    red = redact_query(inner, _depth=depth + 1)
+    if red == inner and stripped is None: return None   # nothing redacted inside: keep the original value byte-identical
+    for _ in range(extra): red = up.quote(red, safe="")
+    return red
+def _redact_pairs(text, _depth=0):
     """Redact sensitive values in a query or fragment string. Splits on & AND ; (both are separators in the wild;
-    parse_qsl alone misses ;). Byte-identical when nothing is redacted; on a rebuild every name/value is re-quoted
+    parse_qsl alone misses ;). Values that are themselves URLs (redirect params) are redacted recursively up to
+    _REDIRECT_DEPTH_CAP levels; a still-nested value past the cap fails closed to ***.
+    Byte-identical when nothing is redacted; on a rebuild every name/value is re-quoted
     so an encoded separator (%26) inside a benign value can never leak out as a real one."""
     pieces = []
     for pc in re.split("[&;]", text):
         k, eq, v = pc.partition("=")
         pieces.append((up.unquote_plus(k), eq, up.unquote_plus(v)))   # decode once, re-quote once: a%26b round-trips as a%26b, never as a real &
-    if not any(eq and _sensitive(k) for k, eq, _v in pieces): return text   # detection on the DECODED key: tok%65n cannot dodge it
+    nested = False
+    for i, (k, eq, v) in enumerate(pieces):
+        if not eq: continue
+        nv = _redact_nested_value(v, _depth)
+        if nv is not None: pieces[i] = (k, eq, nv); nested = True
+    if not nested and not any(eq and _sensitive(k) for k, eq, _v in pieces): return text   # detection on the DECODED key: tok%65n cannot dodge it
     out = []
     for k, eq, v in pieces:
         if eq and _sensitive(k): out.append(up.quote(k, safe="") + "=***")
@@ -318,18 +377,23 @@ def norm_netloc(scheme, netloc):
         host += ":%d" % port
     return host
 
-def redact_query(u):
+def redact_query(u, _depth=0):
     """Sensitive query AND fragment values (token=, state=, nonce=, *_key, api-key, #access_token=, ...) become *** and any
     userinfo (user:pass@) is stripped: a report gets shared, so it must not carry credentials the crawl happened to see.
     URLs with nothing sensitive and no userinfo pass through byte-identical."""
     try:
         p = up.urlsplit(u)
         creds = "@" in p.netloc
-        q = _redact_pairs(p.query) if p.query else p.query
-        frag = _redact_pairs(p.fragment) if p.fragment else p.fragment
+        q = _redact_pairs(p.query, _depth) if p.query else p.query
+        frag = _redact_pairs(p.fragment, _depth) if p.fragment else p.fragment
         if not creds and q == p.query and frag == p.fragment: return u
         return up.urlunsplit((p.scheme, _bare_netloc(p) if creds else p.netloc, p.path, q, frag))
     except Exception: return u
+def _clip(u, n=70):
+    """A URL for a finding message: redacted FIRST (userinfo, sensitive values), then clipped - a credential
+    longer than the clip must never survive as the prefix of a clipped URL."""
+    return redact_query(u)[:n]
+
 def redact_target(t):
     """The target as reports may show it: no userinfo (public_target), no fragment at all, sensitive query values ***."""
     try:
@@ -440,7 +504,9 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
         url = queue.pop(0); st, body, ct = src.fetch(url)
         label = url if src.kind == "dir" else (up.urlsplit(url).path or "/")
         if st != 200:
-            if url == src.start and st != -2: findings.append(F("high", "broken-link", "Start page not reachable (status %s)" % st, label, "Check the address or folder has index.html"))   # -2 (robots-blocked) gets its own finding above
+            if url == src.start and st != -2:   # -2 (robots-blocked) gets its own finding above
+                if st == 429: findings.append(F("high", "unverified-page", "Start page could not be verified: the server rate-limited the check (429 Too Many Requests); the audit is incomplete. This does not mean the page is broken.", label, "Retry the audit later or check the site's rate limiting"))
+                else: findings.append(F("high", "broken-link", "Start page not reachable (status %s)" % st, label, "Check the address or folder has index.html"))
             continue
         if src.kind == "url" and "html" not in ct.lower(): skipped_ct += 1; continue
         p = parse(body.decode("utf-8", "replace")); pages[url] = {"label": label, "bytes": len(body), "p": p}
@@ -506,7 +572,7 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
             u = up.urlsplit(n)
             if u.scheme in ("http", "https") and u.netloc:
                 if not (src.kind == "url" and (u.scheme, norm_netloc(u.scheme, u.netloc)) == src.origin): third.add(norm_netloc(u.scheme, u.netloc))   # normalized: no userinfo, no case/port noise, ever
-                if https and u.scheme == "http": findings.append(F("high", "mixed-content", "Insecure http:// resource on an https page: " + n[:80], lab, "Use https"))
+                if https and u.scheme == "http": findings.append(F("high", "mixed-content", "Insecure http:// resource on an https page: " + _clip(n, 80), lab, "Use https"))
         trk = sorted(h for h in third if any(t in h for t in TRACKERS)); raw = sorted(h for h in third if h not in trk)
         if trk: findings.append(F("high", "trackers", "Known tracker(s): " + ", ".join(trk), lab, "Remove, or use a cookieless analytics tool"))
         if raw: findings.append(F("low", "third-party", "Loads from %d other host(s): %s" % (len(raw), ", ".join(raw[:5])), lab, "Self-host or drop what you can"))
@@ -518,12 +584,12 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
             host = norm_netloc(up.urlsplit(n).scheme, up.urlsplit(n).netloc) if n else ""
             if n and n.startswith(("http://", "https://")) and not (src.kind == "url" and src.same_origin(n)) and not s.get("integrity") \
                     and not any(t in host for t in TRACKERS + NO_SRI_HOSTS):
-                findings.append(F("low", "sri-missing", "Third-party asset without integrity attribute: " + n[:70], lab, "SRI suits version-pinned CDN files only; pin the version and add integrity + crossorigin"))
+                findings.append(F("low", "sri-missing", "Third-party asset without integrity attribute: " + _clip(n), lab, "SRI suits version-pinned CDN files only; pin the version and add integrity + crossorigin"))
             for rx, name, safe, adv in OLD_LIBS:
                 m = rx.search(ref or "")
                 if m and ver(m.group(1)) < safe: findings.append(F("high", "old-library", "%s %s is outdated (%s)" % (name, m.group(1), adv), lab, "Upgrade %s" % name))
         for h in p.links:
-            if REDIR_PARAMS.search(h): findings.append(F("medium", "open-redirect", "Link carries an external redirect parameter: " + h[:70], lab, "Allow-list redirect targets"))
+            if REDIR_PARAMS.search(h): findings.append(F("medium", "open-redirect", "Link carries an external redirect parameter: " + _clip(h), lab, "Allow-list redirect targets"))
         if not any("privacy" in (a.get("href", "") + t).lower() for a, t in p.anchors) and url == src.start:
             findings.append(F("medium", "privacy-link", "No privacy notice link found on the start page", lab, "Link a privacy policy from every page"))
         for h in p.links:
@@ -536,20 +602,20 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
                 checked += 1
             s2, _, _ = src.fetch(n)
             if s2 == -4:
-                broken_seen.add(n); findings.append(F("medium", "broken-link", "Redirect loop or too many redirects: %s" % h[:70], lab, "Fix the redirect"))
+                broken_seen.add(n); findings.append(F("medium", "broken-link", "Redirect loop or too many redirects: %s" % _clip(h), lab, "Fix the redirect"))
             elif s2 == -3:
-                broken_seen.add(n); findings.append(F("low", "broken-link", "Redirect to another host, not followed: %s" % h[:70], lab, "Check the redirect target"))
+                broken_seen.add(n); findings.append(F("low", "broken-link", "Redirect to another host, not followed: %s" % _clip(h), lab, "Check the redirect target"))
             elif s2 == 429:
-                broken_seen.add(n); findings.append(F("low", "unverified-page", "Link could not be verified: the server rate-limited the check (429 Too Many Requests): %s" % h[:70], lab, "Not necessarily broken: retry the audit later or check the rate limiting"))
+                broken_seen.add(n); findings.append(F("low", "unverified-page", "Link could not be verified: the server rate-limited the check (429 Too Many Requests): %s" % _clip(h), lab, "Not necessarily broken: retry the audit later or check the rate limiting"))
             elif s2 in (404, 0) or s2 >= 400:
-                broken_seen.add(n); findings.append(F("high", "broken-link", "Broken link %s (status %s)" % (h[:80], s2), lab, "Fix or remove the link"))
+                broken_seen.add(n); findings.append(F("high", "broken-link", "Broken link %s (status %s)" % (_clip(h, 80), s2), lab, "Fix or remove the link"))
         for i in p.imgs:
             s = i.get("src", ""); n = src.resolve(url, s) if s else None
             if n and not n.startswith("//") and ((src.kind == "dir" and not n.startswith("http")) or (src.kind == "url" and src.same_origin(n))):
                 s2, b2, _ = src.fetch(n)
-                if s2 == 429: findings.append(F("low", "unverified-page", "Image could not be verified: the server rate-limited the check (429 Too Many Requests): %s" % s[:70], lab, "Not necessarily missing: retry the audit later or check the rate limiting"))
-                elif s2 in (404, 0) or s2 >= 400: findings.append(F("high", "broken-image", "Image not found: %s" % s[:80], lab, "Fix the path"))
-                elif len(b2) > 300_000: findings.append(F("medium", "image-weight", "Image %s is %d KB" % (s[:60], len(b2) // 1024), lab, "Compress or resize"))
+                if s2 == 429: findings.append(F("low", "unverified-page", "Image could not be verified: the server rate-limited the check (429 Too Many Requests): %s" % _clip(s), lab, "Not necessarily missing: retry the audit later or check the rate limiting"))
+                elif s2 in (404, 0) or s2 >= 400: findings.append(F("high", "broken-image", "Image not found: %s" % _clip(s, 80), lab, "Fix the path"))
+                elif len(b2) > 300_000: findings.append(F("medium", "image-weight", "Image %s is %d KB" % (_clip(s, 60), len(b2) // 1024), lab, "Compress or resize"))
     for t, labs in titles.items():
         if len(labs) > 1: findings.append(F("medium", "title-duplicate", "Same title on %d pages: %s" % (len(labs), t[:50]), ", ".join(labs[:3]), "Give each page its own title"))
     if src.kind == "url":
