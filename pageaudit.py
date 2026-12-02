@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.17"
+__version__ = "0.2.18"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -179,7 +179,7 @@ class Source:
         self.allow_private = allow_private; self.cache = {}; self.cached = 0; self.hdr = {}
         if target.startswith(("http://", "https://")):
             self.kind = "url"; self.root = target
-            u = up.urlsplit(target); self.origin = (u.scheme, norm_netloc(u.scheme, u.netloc))
+            u = up.urlsplit(target); self.origin = (u.scheme,) + norm_origin(u.scheme, u.netloc); self.netloc = norm_netloc(u.scheme, u.netloc)
             self.start = up.urlunsplit((u.scheme, u.netloc, u.path or "/", u.query, ""))
             self.ip = self.resolve_once(u.hostname, u.port or (443 if u.scheme == "https" else 80))
             self.robots = rp.RobotFileParser(); self.robots_status = None
@@ -239,7 +239,7 @@ class Source:
         except Exception:
             return 0, b"", ""
     def same_origin(self, url):
-        u = up.urlsplit(url); return (u.scheme, norm_netloc(u.scheme, u.netloc)) == self.origin
+        u = up.urlsplit(url); return (u.scheme,) + norm_origin(u.scheme, u.netloc) == self.origin
     def fetch(self, p):
         if p in self.cache: return self.cache[p]
         if self.kind == "url":
@@ -364,17 +364,23 @@ def _bare_netloc(p):
         if p.port: host += ":%d" % p.port
     except ValueError: pass
     return host
-def norm_netloc(scheme, netloc):
-    """Lowercase IDNA host, userinfo removed, default ports dropped: HTTP://EXAMPLE.com:80 and http://example.com are one origin."""
+def norm_origin(scheme, netloc):
+    """Structured origin key (host, port): host lowercased and IDNA-encoded, userinfo removed, a default port is None. Compared as a tuple so [2001:db8::1]:8080 and [2001:db8::1:8080] can never collide (Pally)."""
     try:
         sp = up.urlsplit("//" + netloc)
         host = (sp.hostname or "").lower()
         try: host = host.encode("idna").decode("ascii")
         except (UnicodeError, ValueError): pass
         port = sp.port
-    except ValueError: return netloc.split("@")[-1].lower()
-    if port and not (scheme == "http" and port == 80) and not (scheme == "https" and port == 443):
-        host += ":%d" % port
+    except ValueError: return (netloc.split("@")[-1].lower(), None)
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443): port = None
+    return (host, port)
+
+def norm_netloc(scheme, netloc):
+    """Canonical authority string: IDNA host, userinfo removed, default ports dropped, IPv6 bracketed. HTTP://EXAMPLE.com:80 and http://example.com are one origin."""
+    host, port = norm_origin(scheme, netloc)
+    if ":" in host and not host.startswith("["): host = "[%s]" % host
+    if port is not None: host += ":%d" % port
     return host
 
 def redact_query(u, _depth=0):
@@ -489,7 +495,8 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
         findings.sort(key=lambda f: f["severity"])
         if not full_urls: redact_findings(findings)
         return {"tool": "PageAudit " + __version__, "target": public_target(target) if full_urls else redact_target(target), "mode": "strict" if strict else "normal",
-                "pass_threshold": PASS_STRICT if strict else PASS_NORMAL, "passed": False, "pages": 0, "score": 0, "findings": findings,
+                "pass_threshold": PASS_STRICT if strict else PASS_NORMAL, "passed": None if src.robots_status == 429 else False, "pages": 0,
+                "score": None if src.robots_status == 429 else 0, "status": "incomplete" if src.robots_status == 429 else "complete", "findings": findings,
                 "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
                 "compliance": compliance(findings, 0, True),
                 "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
@@ -499,13 +506,16 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     if up.urlsplit(src.start).path.endswith("/index.html"):
         seen.add(norm(src.start[:-len("index.html")], crawl_queries))   # "/" and "/index.html" are the same page: never audit it twice
     skipped_ext, skipped_ct, collapsed = {}, 0, set()   # nothing the crawl leaves out is silent (distinct paths)
+    rate_limited = False
     t_end = time.monotonic() + total_deadline; checked = 0
     while queue and len(pages) < max_pages and time.monotonic() < t_end:
         url = queue.pop(0); st, body, ct = src.fetch(url)
         label = url if src.kind == "dir" else (up.urlsplit(url).path or "/")
         if st != 200:
             if url == src.start and st != -2:   # -2 (robots-blocked) gets its own finding above
-                if st == 429: findings.append(F("high", "unverified-page", "Start page could not be verified: the server rate-limited the check (429 Too Many Requests); the audit is incomplete. This does not mean the page is broken.", label, "Retry the audit later or check the site's rate limiting"))
+                if st == 429:
+                    findings.append(F("high", "unverified-page", "Start page could not be verified: the server rate-limited the check (429 Too Many Requests); the audit is incomplete. This does not mean the page is broken.", label, "Retry the audit later or check the site's rate limiting"))
+                    rate_limited = True
                 else: findings.append(F("high", "broken-link", "Start page not reachable (status %s)" % st, label, "Check the address or folder has index.html"))
             continue
         if src.kind == "url" and "html" not in ct.lower(): skipped_ct += 1; continue
@@ -571,7 +581,7 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
             if n.startswith("//"): n = "https:" + n
             u = up.urlsplit(n)
             if u.scheme in ("http", "https") and u.netloc:
-                if not (src.kind == "url" and (u.scheme, norm_netloc(u.scheme, u.netloc)) == src.origin): third.add(norm_netloc(u.scheme, u.netloc))   # normalized: no userinfo, no case/port noise, ever
+                if not (src.kind == "url" and (u.scheme,) + norm_origin(u.scheme, u.netloc) == src.origin): third.add(norm_netloc(u.scheme, u.netloc))   # normalized: no userinfo, no case/port noise, ever
                 if https and u.scheme == "http": findings.append(F("high", "mixed-content", "Insecure http:// resource on an https page: " + _clip(n, 80), lab, "Use https"))
         trk = sorted(h for h in third if any(t in h for t in TRACKERS)); raw = sorted(h for h in third if h not in trk)
         if trk: findings.append(F("high", "trackers", "Known tracker(s): " + ", ".join(trk), lab, "Remove, or use a cookieless analytics tool"))
@@ -619,7 +629,7 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
     for t, labs in titles.items():
         if len(labs) > 1: findings.append(F("medium", "title-duplicate", "Same title on %d pages: %s" % (len(labs), t[:50]), ", ".join(labs[:3]), "Give each page its own title"))
     if src.kind == "url":
-        base = up.urlunsplit((src.origin[0], src.origin[1], "", "", ""))
+        base = up.urlunsplit((src.origin[0], src.netloc, "", "", ""))
         s = src.fetch(base + "/sitemap.xml")[0]; r = src.fetch(base + "/robots.txt")[0]
         h0 = src.hdr.get(src.start)
         if h0 is not None: check_headers(h0, https, "/", findings)
@@ -647,11 +657,13 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
         per[f["code"]] = n + 1
     score = max(0, 100 - penalty)
     if not pages: score = 0                    # nothing was audited: never a good score
+    if rate_limited: score = None              # a rate-limited start page is not a 0: the audit is incomplete (Pally)
     findings.sort(key=lambda f: ({"high": 0, "medium": 1, "low": 2}[f["severity"]], f["code"], f["page"] or ""))
     need = PASS_STRICT if strict else PASS_NORMAL
     if not full_urls: redact_findings(findings)
     return {"tool": "PageAudit " + __version__, "target": public_target(target) if full_urls else redact_target(target), "mode": "strict" if strict else "normal",
-            "pass_threshold": need, "passed": score >= need and len(pages) > 0, "pages": len(pages), "score": score, "findings": findings,
+            "pass_threshold": need, "passed": (None if rate_limited else score >= need and len(pages) > 0), "pages": len(pages), "score": score,
+            "status": "incomplete" if rate_limited else "complete", "findings": findings,
             "counts": {k: sum(1 for f in findings if f["severity"] == k) for k in W},
             "compliance": compliance(findings, len(pages), src.kind == "url"),
             "compliance_note": "Share of checks run that passed (pages x checks). Covers only the rules this tool checks, not a certification.",
@@ -664,7 +676,8 @@ def to_html(r):
         f["severity"], f["severity"], e(f["message"]), e(f["page"] or "site"),
         ('<a href="%s" rel="noopener noreferrer">%s</a>' % (e(f["source"], True), e(f["standard"] + ": " + f["rule"])) if f["source"].startswith("https://") else e(f["standard"])),
         e(f["fix"])) for f in r["findings"])
-    c = r["counts"]; col = "#1a7f37" if r["passed"] else "#c62828"
+    c = r["counts"]; col = "#607d8b" if r["status"] == "incomplete" else ("#1a7f37" if r["passed"] else "#c62828")
+    verdict = "INCOMPLETE" if r["status"] == "incomplete" else ("PASS" if r["passed"] else "FAIL"); score_txt = "n.a." if r["score"] is None else str(r["score"])
     return """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PageAudit report</title>
 <style>body{font:15px/1.5 system-ui,sans-serif;margin:0;background:#f7f7f9;color:#1c1c1e}main{max-width:1100px;margin:0 auto;padding:22px 16px}
 h1{font-size:24px}.top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}.score{font-size:56px;font-weight:700;color:%s}
@@ -672,10 +685,10 @@ h1{font-size:24px}.top{display:flex;gap:18px;align-items:center;flex-wrap:wrap}.
 td,th{padding:8px 10px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:13px}.pg{color:#555;word-break:break-word}
 .sv{font-size:12px;padding:1px 8px;border-radius:99px;color:#fff}.high{background:#c62828}.medium{background:#b26a00}.low{background:#607d8b}
 .mut{color:#666;font-size:13px}</style></head><body><main><h1>PageAudit report</h1><div class="mut">%s &middot; %d page(s) &middot; %s mode &middot; %s</div>
-<div class="top"><div class="score" title="PageAudit's own weighted signal, not a standards-conformance score">%d</div><div class="k"><b>%s</b> (pass at %d)</div><div class="k"><b>%d</b> high</div><div class="k"><b>%d</b> medium</div><div class="k"><b>%d</b> low</div></div>
+<div class="top"><div class="score" title="PageAudit's own weighted signal, not a standards-conformance score">%s</div><div class="k"><b>%s</b> (pass at %d)</div><div class="k"><b>%d</b> high</div><div class="k"><b>%d</b> medium</div><div class="k"><b>%d</b> low</div></div>
 <table><tr><th>Severity</th><th>Finding</th><th>Page</th><th>Standard / rule</th><th>Fix</th></tr>%s</table>
 <p class="mut">Passive checks only: simple rules mapped to public standards, read them as prompts, not as a certification. The score is PageAudit's own weighted signal, not a standards-conformance score. Findings labeled \"PageAudit heuristic\" are this tool's own rules of thumb, not failures of any published standard. Core Web Vitals (LCP, INP, CLS) cannot be measured offline; only their known causes are checked. Everything ran on this machine.</p></main></body></html>""" % (
-        col, e(r["target"]), r["pages"], r["mode"], e(r["tool"]), r["score"], "PASS" if r["passed"] else "FAIL", r["pass_threshold"], c["high"], c["medium"], c["low"], rows)
+        col, e(r["target"]), r["pages"], r["mode"], e(r["tool"]), score_txt, verdict, r["pass_threshold"], c["high"], c["medium"], c["low"], rows)
 
 
 def safe(v):
@@ -716,8 +729,12 @@ def main(argv=None):
         wr = csv.writer(buf); wr.writerow(["severity", "code", "message", "page", "fix", "standard", "rule"])
         for x in r["findings"]: wr.writerow([safe(x[k] or "") for k in ("severity", "code", "message", "page", "fix", "standard", "rule")])
         atomic_write(a.csv, buf.getvalue(), enc="utf-8-sig")
-    print("%s: score %d/100 (%s, %s mode), %d page(s), %d high / %d medium / %d low" % (r["target"], r["score"], "PASS" if r["passed"] else "FAIL", r["mode"], r["pages"], r["counts"]["high"], r["counts"]["medium"], r["counts"]["low"]))
+    if r["status"] == "incomplete":
+        print("%s: score n.a. (INCOMPLETE, %s mode), %d page(s), %d high / %d medium / %d low" % (r["target"], r["mode"], r["pages"], r["counts"]["high"], r["counts"]["medium"], r["counts"]["low"]))
+    else:
+        print("%s: score %d/100 (%s, %s mode), %d page(s), %d high / %d medium / %d low" % (r["target"], r["score"], "PASS" if r["passed"] else "FAIL", r["mode"], r["pages"], r["counts"]["high"], r["counts"]["medium"], r["counts"]["low"]))
     for f in r["findings"][:15]: print(" [%s] %s (%s) [%s]" % (f["severity"], f["message"], f["page"] or "site", f["rule"] or f["code"]))
+    if r["status"] == "incomplete": return 2   # rate-limited: neither pass nor fail, CI must not read it as a site defect
     limit = a.fail_under if a.fail_under is not None else r["pass_threshold"]
     return 1 if r["score"] < limit or r["pages"] == 0 else 0
 
