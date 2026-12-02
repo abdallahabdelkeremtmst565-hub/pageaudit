@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.19"
+__version__ = "0.2.20"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -365,25 +365,34 @@ def _bare_netloc(p):
     except ValueError: pass
     return host
 def _ipv4_number(part):
-    """One WHATWG IPv4 number: 0x hex, or decimal ASCII digits without a leading zero (octal-looking parts are NOT IPs - browsers resolve them as DNS names, and treating them as addresses would merge distinct origins)."""
+    """One WHATWG IPv4 number: 0x/0X hex; a leading 0 is OCTAL (010 = 8); a part that is neither (empty, non-digits, or invalid octal like 08) means the host is not an IPv4 address at all (browsers then resolve it as a DNS name)."""
     try:
-        if part.lower().startswith("0x"): return int(part, 16)
+        p = part.lower()
+        if p.startswith("0x"): return int(p, 16)
         if not part or not part.isascii() or not part.isdigit(): return None
-        if len(part) > 1 and part.startswith("0"): return None
+        if len(part) > 1 and part.startswith("0"):
+            return int(part, 8) if all(c in "01234567" for c in part) else None   # WHATWG: leading 0 = octal
         return int(part)
     except ValueError: return None
 
 def canon_host(host):
-    """Canonical IP literal for origin keys (cyber): IPv6 compressed with ipv4-mapped unwrapped ([2001:0DB8::1] and [2001:db8::1] are one host); WHATWG IPv4 forms - single int, hex, short dotted - to dotted-quad (2130706433 = 0x7f000001 = 127.1 = 127.0.0.1). None when not an IP literal."""
+    """Canonical IP literal for origin keys (Pally/cyber): IPv6 compressed exactly as written - a mapped literal stays IPv6 ([::ffff:192.0.2.1] is NOT 192.0.2.1: browsers keep them distinct) and a scoped literal keeps its zone (%eth0 vs %eth1 never merge). WHATWG IPv4 spellings fold to dotted-quad: 2130706433 = 0x7f000001 = 0177.0.0.1 = 127.1 = 127.0.0.1. None when not an IP literal."""
     try:
-        ip = ipaddress.ip_address(host)
-        return (getattr(ip, "ipv4_mapped", None) or ip).compressed
+        cand = host.replace("%25", "%") if ":" in host else host   # URLs percent-encode the zone separator
+        ip = ipaddress.ip_address(cand)
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if mapped is not None:
+            out = "::ffff:" + str(mapped)   # pinned across Python versions: 3.13 prints mapped addresses dotted, older ones hex
+            scope = getattr(ip, "scope_id", None)
+            return out + ("%" + scope if scope else "")   # mapped stays IPv6 (distinct from plain IPv4, like browsers); zones never merge
+        return ip.compressed
     except ValueError: pass
     parts = host.split(".")
+    if len(parts) > 1 and parts[-1] == "": parts.pop()   # WHATWG drops one trailing empty part ("127.0.0.1." is still the address)
     if not (1 <= len(parts) <= 4): return None
     nums = [_ipv4_number(p) for p in parts]
     if any(n is None for n in nums): return None
-    if any(n > 255 for n in nums[:-1]) or nums[-1] >= 256 ** (5 - len(nums)): return None
+    if any(n > 255 for n in nums[:-1]) or nums[-1] >= 256 ** (5 - len(nums)): return None   # WHATWG range rules
     val = nums[-1]
     for i, n in enumerate(nums[:-1]): val += n << (8 * (3 - i))
     return str(ipaddress.IPv4Address(val))
@@ -659,8 +668,8 @@ def audit(target, max_pages=50, delay=0.5, allow_private=False, strict=False, de
         base = up.urlunsplit((src.origin[0], src.netloc, "", "", ""))
         s = src.fetch(base + "/sitemap.xml")[0]; r = src.fetch(base + "/robots.txt")[0]
         h0 = src.hdr.get(src.start)
-        if h0 is not None: check_headers(h0, https, "/", findings)
-        cookies_first = [c.split("=", 1)[0] for c in (h0.get_all("Set-Cookie") or [])] if h0 is not None else []
+        if pages and h0 is not None: check_headers(h0, https, "/", findings)   # zero pages audited (e.g. a 429): the audit is incomplete, and grading headers it never really saw is noise (Pally)
+        cookies_first = [c.split("=", 1)[0] for c in (h0.get_all("Set-Cookie") or [])] if pages and h0 is not None else []
         if cookies_first: findings.append(F("medium", "cookie-first-load", "Cookie(s) set on first load, before any consent: " + ", ".join(cookies_first[:4]), "/", "Set only strictly necessary cookies before consent"))
         for path, rx in EXPOSED:      # one polite GET each, public paths only
             u = base + path
