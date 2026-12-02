@@ -11,7 +11,7 @@ import urllib.parse as up, urllib.request as ur, urllib.error as ue
 import urllib.robotparser as rp
 from html.parser import HTMLParser
 
-__version__ = "0.2.20"
+__version__ = "0.2.21"
 UA = "PageAudit/%s (+passive site audit; polite)" % __version__
 MAX_BYTES = 5_000_000
 FETCH_DEADLINE = 15.0          # total seconds per fetch, not per socket read
@@ -367,8 +367,7 @@ def _bare_netloc(p):
 def _ipv4_number(part):
     """One WHATWG IPv4 number: 0x/0X hex; a leading 0 is OCTAL (010 = 8); a part that is neither (empty, non-digits, or invalid octal like 08) means the host is not an IPv4 address at all (browsers then resolve it as a DNS name)."""
     try:
-        p = part.lower()
-        if p.startswith("0x"): return int(p, 16)
+        if re.fullmatch(r"0[xX][0-9a-fA-F]+", part): return int(part[2:], 16)   # strict WHATWG hex: int(p, 16) would also accept 0x_7f000001, +0x... and padded whitespace (Pally v0.2.21)
         if not part or not part.isascii() or not part.isdigit(): return None
         if len(part) > 1 and part.startswith("0"):
             return int(part, 8) if all(c in "01234567" for c in part) else None   # WHATWG: leading 0 = octal
@@ -490,10 +489,11 @@ def check_headers(h, https, lab, out):
     if g("Access-Control-Allow-Origin") == "*" and g("Access-Control-Allow-Credentials").lower() == "true":
         out.append(F("high", "cors-wildcard", "CORS allows any origin with credentials", lab, "Name the allowed origins"))
     for c in (h.get_all("Set-Cookie") or []):
-        name = c.split("=", 1)[0].strip(); low = c.lower(); miss = []
-        if https and "secure" not in low: miss.append("Secure")
-        if "httponly" not in low: miss.append("HttpOnly")
-        if "samesite" not in low: miss.append("SameSite")
+        name = c.split("=", 1)[0].strip(); miss = []
+        attrs = {a.split("=", 1)[0].strip().lower() for a in c.split(";")[1:]}   # attribute NAMES as ;-separated tokens: a value like "notsecure" must not count as the Secure attribute (Pally v0.2.21)
+        if https and "secure" not in attrs: miss.append("Secure")
+        if "httponly" not in attrs: miss.append("HttpOnly")
+        if "samesite" not in attrs: miss.append("SameSite")
         if miss: out.append(F("medium", "cookie-flags", "Cookie %s lacks %s" % (name[:30], ", ".join(miss)), lab, "Set the missing flags"))
 
 
@@ -511,7 +511,8 @@ FAMILIES = {
 def compliance(findings, pages, is_url):
     out = {}
     for fam, (pp, site) in FAMILIES.items():
-        if not is_url and fam == "OWASP secure headers": out[fam] = None; continue   # headers need a live server
+        if fam == "OWASP secure headers" and (not is_url or pages == 0): out[fam] = None; continue   # headers need a live server AND at least one audited page: zero pages means they were gated off, not passed (Pally v0.2.21)
+        if fam == "GDPR/ePrivacy signals" and pages == 0: out[fam] = None; continue   # its site checks (first-load cookie, privacy link) need an audited page too
         run = pages * len(pp) + len(site)
         bad = len({(f["code"], f["page"] if f["code"] in pp else None) for f in findings if f["code"] in pp or f["code"] in site})
         out[fam] = {"run": run, "passed": max(0, run - bad), "pct": round(100 * max(0, run - bad) / run, 1) if run else None}
